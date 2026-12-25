@@ -1,0 +1,11 @@
+{
+  "name": "line-agent-bridge",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "mkdir -p test/results && node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=spec --test-reporter-destination=test/results/e2e.txt 'test/*.test.mjs'",
+    "latency": "node test/latency.mjs 20",
+    "start": "node src/node-server.mjs"
+  }
+}

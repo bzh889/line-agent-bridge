@@ -1,0 +1,522 @@
+// LINE bridge core. Web-standard Request/Response + WebCrypto only,
+// so the same handler runs on Cloudflare Workers, Deno Deploy, and Node 18+.
+//
+// Data shapes
+//   Config   { ownerUserId, groups: { [groupId]: GroupConfig } }
+//   GroupConfig { enabled, trigger: 'mention' | 'all', features: string[], note }
+//   Item     { id, kind: 'message' | 'join' | 'leave', source, text, replyToken,
+//              lineTimestamp, receivedAt, group, triggeredBy }
+//              group = GroupConfig snapshot or null; triggeredBy (messages only) =
+//              'keyword' | 'mention' | 'all' | 'owner'. Message items also carry messageId;
+//              pulled message items gain context (ContextEntry[], oldest first, excludes the
+//              triggering message) and tasks (open Task[] for the same context key).
+//   ContextEntry { userId, text, timestamp, messageId }   buffered per key (groupId, or owner userId for 1:1)
+//   Task     { id, groupId, title, status, note, createdAt, updatedAt }
+//              groupId = context key; status keys of TASK_STATUS
+//
+// Routes
+//   POST /webhook          LINE -> bridge (X-Line-Signature)
+//   GET  /agent/pull        the agent long-poll, leases queued items (Bearer AGENT_SHARED_SECRET)
+//   POST /agent/reply       the agent answer -> LINE reply (push fallback only when asked)
+//   POST /agent/push        proactive push {groupId|userId, messages}; same monthly quota as reply fallback
+//   POST /agent/ack         the agent finished an item without replying
+//   GET  /agent/groups      list group configs
+//   PUT  /agent/groups/:id  update one group config (owner's decision, relayed by the agent)
+//   POST /agent/tasks       create task {groupId, title, status?, note?}
+//   PUT  /agent/tasks/:id   update {status?, note?, title?}
+//   GET  /agent/tasks       open tasks, optional ?groupId=
+//   GET  /agent/quota       reply/push counters for the month
+
+const enc = new TextEncoder();
+
+export const DEFAULTS = {
+  replyWindowMs: 50_000, // LINE guarantees ~1 min; keep a safety margin
+  // Shorter than the reply window, so a dropped long-poll response does not
+  // hide an item past its free reply. Duplicate answers are blocked in reply().
+  leaseMs: 40_000,
+  pullWaitMs: 25_000,
+  pushMonthlyLimit: 200,
+  pushWarnAt: 180,
+  // A message still queued/leased this recently makes new ones get a busy reply.
+  busyWindowMs: 90_000,
+  contextBufferSize: 200, // text messages kept per group / owner 1:1
+  contextAttach: 50, // newest of those attached to each pulled item
+};
+
+// status -> closed
+export const TASK_STATUS = { open: false, in_progress: false, waiting: false, done: true, cancelled: true };
+
+export function newGroupConfig() {
+  return { enabled: false, trigger: 'mention', features: ['chat'], note: '' };
+}
+
+// ---- signature -----------------------------------------------------------
+
+export async function lineSignature(channelSecret, body) {
+  const key = await crypto.subtle.importKey(
+    'raw', enc.encode(channelSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const bytes = typeof body === 'string' ? enc.encode(body) : body; // raw request bytes preferred
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, bytes));
+  let bin = '';
+  for (const b of mac) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// ---- filtering (pure) ----------------------------------------------------
+
+// Returns { action: 'enqueue', item, query } | { action: 'drop', reason }
+//   | { action: 'register', groupId, item } | { action: 'bind', groupId, enabled, replyToken }
+// query = message text without the trigger prefix (not stored in the item).
+export const DEFAULT_KEYWORDS = ['小幫手'];
+
+// Matches a message that starts with one of the keywords, ignoring case. A
+// keyword ending in a word character must not run on into more of them, so
+// "bot" triggers on "bot, hi" but not on "bottle".
+export function keywordPattern(keywords) {
+  const alts = keywords.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + (/\w$/.test(k) ? '(?!\\w)' : ''));
+  return new RegExp(`^\\s*(?:${alts.join('|')})`, 'i');
+}
+
+// TRIGGER_KEYWORDS env: comma-separated; unset or blank falls back to the default.
+export function parseKeywords(value) {
+  const list = (value ?? '').split(',').map((k) => k.trim()).filter(Boolean);
+  return list.length ? list : DEFAULT_KEYWORDS;
+}
+
+const DEFAULT_KEYWORD = keywordPattern(DEFAULT_KEYWORDS);
+const BIND = /^小幫手[\s\u3000]*綁定群組$/;
+const UNBIND = /^小幫手[\s\u3000]*解除綁定$/;
+
+export function classify(event, config, receivedAt, keyword = DEFAULT_KEYWORD) {
+  const src = event.source ?? {};
+  const base = {
+    id: event.webhookEventId,
+    source: { type: src.type, groupId: src.groupId ?? src.roomId ?? null, userId: src.userId ?? null },
+    replyToken: event.replyToken ?? null,
+    lineTimestamp: event.timestamp,
+    receivedAt,
+  };
+  if (event.type === 'message') base.messageId = event.message?.id ?? null;
+
+  if (event.type === 'join') {
+    const groupId = base.source.groupId;
+    const known = config.groups[groupId];
+    // Joining never enables a group. The agent is told so it can ask the owner.
+    return { action: 'register', groupId, item: { ...base, kind: 'join', text: null, group: known ?? newGroupConfig() } };
+  }
+  if (event.type === 'leave') {
+    return { action: 'enqueue', item: { ...base, kind: 'leave', text: null, replyToken: null, group: null } };
+  }
+  if (event.type !== 'message') return { action: 'drop', reason: `event type ${event.type} not handled` };
+  if (event.message?.type !== 'text') return { action: 'drop', reason: `message type ${event.message?.type} not handled` };
+
+  const text = event.message.text;
+
+  if (src.type === 'user') {
+    if (!config.ownerUserId || src.userId !== config.ownerUserId) return { action: 'drop', reason: '1:1 from non-owner' };
+    return { action: 'enqueue', item: { ...base, kind: 'message', text, group: null, triggeredBy: 'owner' }, query: text.trim() };
+  }
+
+  if (src.type === 'group' || src.type === 'room') {
+    const trimmed = text.trim();
+    const enabled = BIND.test(trimmed) ? true : UNBIND.test(trimmed) ? false : null;
+    if (enabled !== null) {
+      if (!config.ownerUserId || src.userId !== config.ownerUserId) return { action: 'drop', reason: 'bind command from non-owner' };
+      return { action: 'bind', groupId: base.source.groupId, enabled, replyToken: base.replyToken };
+    }
+    const group = config.groups[base.source.groupId];
+    if (!group) return { action: 'drop', reason: 'unknown group' };
+    if (!group.enabled) return { action: 'drop', reason: 'group disabled' };
+    const self = event.message.mention?.mentionees?.find((m) => m.isSelf === true);
+    let triggeredBy, query;
+    if (self) {
+      triggeredBy = 'mention';
+      query = (text.slice(0, self.index) + text.slice(self.index + self.length)).replace(/^[\s\p{P}]+/u, '').trim();
+    } else if (keyword.test(text)) {
+      triggeredBy = 'keyword';
+      query = text.replace(keyword, '').replace(/^[\s\p{P}]+/u, '').trim();
+    } else if (group.trigger === 'all') {
+      triggeredBy = 'all';
+      query = trimmed;
+    } else {
+      return { action: 'drop', reason: 'not addressed to the bot' };
+    }
+    return { action: 'enqueue', item: { ...base, kind: 'message', text, group, triggeredBy }, query };
+  }
+
+  return { action: 'drop', reason: `source type ${src.type} not handled` };
+}
+
+// Buffered for follow-up context: text from an enabled group/room, or the owner's 1:1.
+export function contextEntry(event, config) {
+  if (event.type !== 'message' || event.message?.type !== 'text') return null;
+  const src = event.source ?? {};
+  let key;
+  if (src.type === 'user') {
+    if (!config.ownerUserId || src.userId !== config.ownerUserId) return null;
+    key = src.userId;
+  } else if (src.type === 'group' || src.type === 'room') {
+    key = src.groupId ?? src.roomId;
+    if (!config.groups[key]?.enabled) return null;
+  } else return null;
+  return { key, entry: { userId: src.userId ?? null, text: event.message.text, timestamp: event.timestamp, messageId: event.message.id } };
+}
+
+// ---- fast lane (pure) ----------------------------------------------------
+
+const FAST = [
+  ['time', /^(?:現在幾點了?|幾點了|現在時間|現在是幾點|目前時間)$/],
+  ['date', /^(?:今天是?(?:星期幾|禮拜幾|週幾|幾號|幾月幾[號日])|今天日期|星期幾)$/],
+];
+
+function fastKind(query) {
+  const q = query.trim().replace(/[?？!！。.~]+$/, '').replace(/[呢啊呀]$/, '').trim();
+  return FAST.find(([, re]) => re.test(q))?.[0] ?? null;
+}
+
+// Answer for trivial time/date questions (Asia/Taipei), or null to send it to the agent.
+export function fastAnswer(query, nowMs) {
+  const kind = fastKind(query);
+  if (!kind) return null;
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Taipei', year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short',
+  }).formatToParts(nowMs).map((x) => [x.type, x.value]));
+  if (kind === 'time') return `現在是 ${p.hour}:${p.minute}（台北時間）`;
+  const wd = { Sun: '日', Mon: '一', Tue: '二', Wed: '三', Thu: '四', Fri: '五', Sat: '六' }[p.weekday];
+  return `今天是 ${p.year}年${p.month}月${p.day}日 星期${wd}（台北時間）`;
+}
+
+// ---- LINE API client (injectable for tests) ------------------------------
+
+export function lineApiClient(accessToken, base = 'https://api.line.me') {
+  const call = async (method, path, body) => {
+    const res = await fetch(base + path, {
+      method,
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? safeJson(text) : null };
+  };
+  return {
+    reply: (replyToken, messages) => call('POST', '/v2/bot/message/reply', { replyToken, messages }),
+    push: (to, messages) => call('POST', '/v2/bot/message/push', { to, messages }),
+    memberCount: (chatId) => call('GET', `/v2/bot/${chatId.startsWith('R') ? 'room' : 'group'}/${chatId}/members/count`),
+    loading: (chatId, seconds) => call('POST', '/v2/bot/chat/loading/start', { chatId, loadingSeconds: seconds }),
+  };
+}
+
+function safeJson(t) {
+  try { return JSON.parse(t); } catch { return t; }
+}
+
+// ---- HTTP handler --------------------------------------------------------
+
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+const monthKey = (ms) => new Date(ms).toISOString().slice(0, 7);
+
+const SECRETS = ['LINE_CHANNEL_SECRET', 'LINE_CHANNEL_ACCESS_TOKEN', 'AGENT_SHARED_SECRET'];
+
+// Fail closed: a missing secret would otherwise become the literal "undefined".
+// Placeholder values are accepted only when MOCK_MODE=1 (local tests).
+export function unusableSecrets(env) {
+  return SECRETS.filter((k) => !env[k] || (env[k].startsWith('PLACEHOLDER') && env.MOCK_MODE !== '1'));
+}
+
+const BOUND_TEXT = '已綁定，這個群組可以呼叫我了。以關鍵字開頭或 @ 提及我即可。';
+const UNBOUND_TEXT = '已解除綁定。';
+const BUSY_TEXT = '忙線中，請稍後再問一次。';
+
+class BadRequest extends Error {}
+const readJson = async (req) => {
+  try { return await req.json(); } catch { throw new BadRequest('body must be JSON'); }
+};
+
+export function createBridge({ store, env, line, now = () => Date.now(), opts = {} }) {
+  const o = { ...DEFAULTS, ...opts };
+  const keyword = keywordPattern(parseKeywords(env.TRIGGER_KEYWORDS));
+  const inflight = new Set(); // reply ids being sent; one bridge instance per queue (DO or Node)
+
+  const agentAuthed = (req) => {
+    const h = req.headers.get('Authorization') ?? '';
+    return timingSafeEqual(h, `Bearer ${env.AGENT_SHARED_SECRET}`);
+  };
+
+  // Owner comes from env when set, so a stored config can never pin a placeholder.
+  const loadConfig = async () => {
+    const c = await store.getConfig();
+    return env.OWNER_USER_ID ? { ...c, ownerUserId: env.OWNER_USER_ID } : c;
+  };
+
+  // Direct replies must never fail the webhook; the token is single use.
+  async function directReply(replyToken, text) {
+    if (!replyToken) return;
+    try {
+      const r = await line.reply(replyToken, [{ type: 'text', text }]);
+      if (r.status === 200) await store.addQuota(monthKey(now()), 'reply', 1);
+    } catch { /* LINE down or token rejected: nothing more to do */ }
+  }
+
+  async function webhook(req) {
+    const raw = new Uint8Array(await req.arrayBuffer());
+    const sig = req.headers.get('X-Line-Signature');
+    const expected = await lineSignature(env.LINE_CHANNEL_SECRET, raw);
+    if (!timingSafeEqual(sig, expected)) return json(401, { error: 'bad signature' });
+
+    const receivedAt = now();
+    let config = await loadConfig();
+    const parsed = safeJson(new TextDecoder().decode(raw));
+    const events = Array.isArray(parsed?.events) ? parsed.events : [];
+    const outcome = [];
+    for (const ev of events) {
+      const ctx = contextEntry(ev, config);
+      if (ctx) await store.appendContext(ctx.key, ctx.entry, o.contextBufferSize);
+      const c = classify(ev, config, receivedAt, keyword);
+      if (c.action === 'drop') { outcome.push({ id: ev.webhookEventId, dropped: c.reason }); continue; }
+      if (c.action === 'bind') {
+        await store.putGroup(c.groupId, { enabled: c.enabled });
+        config = await loadConfig(); // later events in this batch see the new state
+        await directReply(c.replyToken, c.enabled ? BOUND_TEXT : UNBOUND_TEXT);
+        outcome.push({ id: ev.webhookEventId, bound: c.enabled });
+        continue;
+      }
+      if (c.action === 'register') await store.registerGroup(c.groupId, c.item.group);
+      if (c.item.kind === 'message') {
+        const fast = fastAnswer(c.query, receivedAt);
+        if (fast) {
+          await directReply(c.item.replyToken, fast);
+          outcome.push({ id: c.item.id, fast: fastKind(c.query) });
+          continue;
+        }
+        if (await store.get(c.item.id)) { outcome.push({ id: c.item.id, queued: false, kind: c.item.kind }); continue; }
+        if (await store.hasActiveMessage(receivedAt - o.busyWindowMs)) {
+          await directReply(c.item.replyToken, BUSY_TEXT);
+          outcome.push({ id: c.item.id, busy: true });
+          continue;
+        }
+      }
+      const fresh = await store.enqueue(c.item);
+      outcome.push({ id: c.item.id, queued: fresh, kind: c.item.kind });
+      if (fresh && c.item.kind === 'message' && c.item.source.type === 'user') {
+        // Typing indicator for the owner's 1:1 while the agent wakes. Best effort.
+        line.loading(c.item.source.userId, 60).catch(() => {});
+      }
+    }
+    // LINE needs a fast 200; all work beyond enqueue happens on the agent's side.
+    return json(200, { outcome });
+  }
+
+  async function pull(url) {
+    const num = (k, d) => { const v = Number(url.searchParams.get(k) ?? d); return Number.isFinite(v) && v >= 0 ? v : d; };
+    const max = Math.min(Math.floor(num('max', 10)), 50) || 1;
+    const wait = Math.min(num('wait', o.pullWaitMs), o.pullWaitMs);
+    const items = await store.lease(max, o.leaseMs, wait, now);
+    const t = now();
+    return json(200, {
+      now: t,
+      items: await Promise.all(items.map(async (it) => {
+        const out = { ...it, replyDeadline: it.lineTimestamp + o.replyWindowMs };
+        if (it.kind !== 'message') return out;
+        const key = it.source.groupId ?? it.source.userId;
+        const ctx = await store.getContext(key, o.contextAttach + 1, it.lineTimestamp);
+        out.context = ctx.filter((e) => e.messageId !== it.messageId).slice(-o.contextAttach);
+        out.tasks = await openTasks(key);
+        return out;
+      })),
+    });
+  }
+
+  const openTasks = async (groupId) => (await store.listTasks(groupId)).filter((x) => !TASK_STATUS[x.status]);
+
+  async function costOfPush(to) {
+    if (to.startsWith('U')) return 1;
+    const r = await line.memberCount(to);
+    return r.status === 200 ? r.body.count : null;
+  }
+
+  // One chain per instance: concurrent pushes must not both pass the limit check.
+  let pushChain = Promise.resolve();
+  const quotaPush = (to, messages) => {
+    const run = pushChain.then(() => pushOnce(to, messages));
+    pushChain = run.catch(() => {});
+    return run;
+  };
+
+  async function pushOnce(to, messages) {
+    const month = monthKey(now());
+    const cost = await costOfPush(to);
+    const used = (await store.getQuota(month)).pushPoints;
+    if (cost === null) return { sent: false, kind: 'unavailable', push: 'skipped: member count unavailable' };
+    if (used + cost > o.pushMonthlyLimit) {
+      return { sent: false, kind: 'limit', push: `skipped: would exceed ${o.pushMonthlyLimit} (used ${used}, cost ${cost})` };
+    }
+    const r = await line.push(to, messages);
+    if (r.status !== 200) return { sent: false, kind: 'failed', push: `failed ${r.status}`, body: r.body };
+    await store.addQuota(month, 'pushPoints', cost);
+    return { sent: true, cost, status: r.status, warn: used + cost >= o.pushWarnAt };
+  }
+
+  async function push(req) {
+    const { groupId, userId, messages } = (await readJson(req)) ?? {};
+    if (!Array.isArray(messages) || messages.length === 0 || messages.length > 5) {
+      return json(400, { error: 'messages must be 1..5 LINE message objects' });
+    }
+    const hasG = groupId !== undefined && groupId !== null, hasU = userId !== undefined && userId !== null;
+    if (hasG === hasU || (hasG && typeof groupId !== 'string') || (hasU && typeof userId !== 'string')) {
+      return json(400, { error: 'give exactly one of groupId, userId' });
+    }
+    const config = await loadConfig();
+    if (hasG) {
+      if (!config.groups[groupId]?.enabled) return json(403, { error: 'group not enabled' });
+    } else if (!config.ownerUserId || userId !== config.ownerUserId) {
+      return json(403, { error: 'userId is not the owner' });
+    }
+    const p = await quotaPush(groupId ?? userId, messages);
+    const quota = await store.getQuota(monthKey(now()));
+    if (p.sent) return json(200, { result: { via: 'push', cost: p.cost, status: p.status, warn: p.warn }, quota });
+    const { sent, kind, ...result } = p;
+    return json(kind === 'limit' ? 429 : 502, { result, quota });
+  }
+
+  async function reply(req) {
+    const { id, messages, allowPush = false } = await readJson(req);
+    if (!Array.isArray(messages) || messages.length === 0 || messages.length > 5) {
+      return json(400, { error: 'messages must be 1..5 LINE message objects' });
+    }
+    if (inflight.has(id)) return json(409, { error: 'reply already in flight' });
+    inflight.add(id);
+    try {
+      return await replyOnce(id, messages, allowPush === true);
+    } finally {
+      inflight.delete(id);
+    }
+  }
+
+  async function replyOnce(id, messages, allowPush) {
+    const item = await store.get(id);
+    if (!item) return json(404, { error: 'unknown item' });
+    if (item.status === 'done') return json(409, { error: 'already answered', result: item.result });
+    if (item.kind !== 'message') return json(403, { error: `cannot answer a ${item.kind} event` });
+    if (item.source.groupId) {
+      // Re-check now: the group may have been disabled after the item was queued.
+      const g = (await loadConfig()).groups[item.source.groupId];
+      if (!g?.enabled) return json(403, { error: 'group not enabled' });
+    }
+
+    const t = now();
+    const month = monthKey(t);
+    const to = item.source.groupId ?? item.source.userId;
+    let result;
+
+    if (item.replyToken && t - item.lineTimestamp < o.replyWindowMs) {
+      const r = await line.reply(item.replyToken, messages);
+      if (r.status === 200) {
+        await store.addQuota(month, 'reply', 1);
+        result = { via: 'reply', status: r.status };
+      } else {
+        result = { via: 'reply-failed', status: r.status, body: r.body };
+      }
+    } else {
+      result = { via: 'reply-expired' };
+    }
+
+    if (result.via !== 'reply' && allowPush) {
+      const p = await quotaPush(to, messages);
+      if (p.sent) result = { via: 'push', cost: p.cost, status: p.status, warn: p.warn };
+      else result = { ...result, push: p.push, ...(p.body !== undefined ? { body: p.body } : {}) };
+    }
+
+    const delivered = result.via === 'reply' || result.via === 'push';
+    if (delivered) await store.complete(id, result);
+    return json(delivered ? 200 : 502, { result, quota: await store.getQuota(month) });
+  }
+
+  const nonEmpty = (v) => typeof v === 'string' && v.trim() !== '';
+  const validStatus = (v) => typeof v === 'string' && Object.hasOwn(TASK_STATUS, v);
+
+  async function createTask(req) {
+    const { groupId, title, status = 'open', note = '' } = (await readJson(req)) ?? {};
+    if (!nonEmpty(groupId) || !nonEmpty(title)) return json(400, { error: 'groupId and title must be non-empty strings' });
+    if (!validStatus(status)) return json(400, { error: `status must be one of ${Object.keys(TASK_STATUS).join(', ')}` });
+    const t = now();
+    const task = { id: 'T' + crypto.randomUUID().slice(0, 8), groupId, title, status, note: String(note), createdAt: t, updatedAt: t };
+    await store.putTask(task);
+    return json(201, { taskId: task.id, task });
+  }
+
+  async function updateTask(req, id) {
+    const patch = (await readJson(req)) ?? {};
+    const task = await store.getTask(id);
+    if (!task) return json(404, { error: 'unknown task' });
+    if (patch.status !== undefined && !validStatus(patch.status)) return json(400, { error: `status must be one of ${Object.keys(TASK_STATUS).join(', ')}` });
+    const allowed = {};
+    if (patch.status !== undefined) allowed.status = patch.status;
+    if (typeof patch.note === 'string') allowed.note = patch.note;
+    if (nonEmpty(patch.title)) allowed.title = patch.title;
+    if (!Object.keys(allowed).length) return json(400, { error: 'nothing to update: give status, note or title' });
+    const next = { ...task, ...allowed, updatedAt: now() };
+    await store.putTask(next);
+    return json(200, { task: next });
+  }
+
+  async function ack(req) {
+    const { id, note = 'no reply' } = await readJson(req);
+    const item = await store.get(id);
+    if (!item) return json(404, { error: 'unknown item' });
+    if (item.status === 'done') return json(409, { error: 'already finished', result: item.result });
+    await store.complete(id, { via: 'none', note });
+    return json(200, { ok: true });
+  }
+
+  async function putGroup(req, groupId) {
+    const patch = (await readJson(req)) ?? {};
+    const allowed = {};
+    if (typeof patch.enabled === 'boolean') allowed.enabled = patch.enabled;
+    if (patch.trigger === 'mention' || patch.trigger === 'all') allowed.trigger = patch.trigger;
+    if (Array.isArray(patch.features)) allowed.features = patch.features.map(String);
+    if (typeof patch.note === 'string') allowed.note = patch.note;
+    const g = await store.putGroup(groupId, allowed);
+    return json(200, { groupId, group: g });
+  }
+
+  return {
+    async fetch(req) {
+      const missing = unusableSecrets(env);
+      if (missing.length) return json(500, { error: `bridge not configured: ${missing.join(', ')}` });
+      try {
+        return await route(req);
+      } catch (err) {
+        if (err instanceof BadRequest) return json(400, { error: err.message });
+        throw err;
+      }
+    },
+  };
+
+  async function route(req) {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    if (req.method === 'POST' && p === '/webhook') return webhook(req);
+    if (!p.startsWith('/agent/')) return json(404, { error: 'not found' });
+    if (!agentAuthed(req)) return json(401, { error: 'unauthorized' });
+    if (req.method === 'GET' && p === '/agent/pull') return pull(url);
+    if (req.method === 'POST' && p === '/agent/reply') return reply(req);
+    if (req.method === 'POST' && p === '/agent/push') return push(req);
+    if (req.method === 'POST' && p === '/agent/tasks') return createTask(req);
+    if (req.method === 'PUT' && p.startsWith('/agent/tasks/')) return updateTask(req, decodeURIComponent(p.slice('/agent/tasks/'.length)));
+    if (req.method === 'GET' && p === '/agent/tasks') return json(200, { tasks: await openTasks(url.searchParams.get('groupId') || undefined) });
+    if (req.method === 'POST' && p === '/agent/ack') return ack(req);
+    if (req.method === 'GET' && p === '/agent/groups') return json(200, (await store.getConfig()).groups);
+    if (req.method === 'PUT' && p.startsWith('/agent/groups/')) return putGroup(req, decodeURIComponent(p.slice('/agent/groups/'.length)));
+    if (req.method === 'GET' && p === '/agent/quota') return json(200, await store.getQuota(monthKey(now())));
+    return json(404, { error: 'not found' });
+  }
+}

@@ -1,0 +1,7 @@
+*.log
+media-generation-*
+node_modules/
+.wrangler/
+.dev.vars
+
+bridge/test/results/

@@ -1,0 +1,11 @@
+{
+  "ownerUserId": "U_PLACEHOLDER_OWNER_USER_ID",
+  "groups": {
+    "C_PLACEHOLDER_TEST_GROUP": {
+      "enabled": true,
+      "trigger": "mention",
+      "features": ["chat", "query", "reminder"],
+      "note": "測試群組（範例）"
+    }
+  }
+}

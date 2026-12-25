@@ -1,0 +1,23 @@
+# Not deployed. Placeholders only; real secrets go in with `wrangler secret put`.
+name = "line-agent-bridge"
+main = "src/worker.mjs"
+compatibility_date = "2026-12-01"
+
+[[durable_objects.bindings]]
+name = "BRIDGE"
+class_name = "BridgeQueue"
+
+# SQLite-backed Durable Objects.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BridgeQueue"]
+
+[vars]
+INITIAL_CONFIG = '{"ownerUserId":null,"groups":{}}'
+# Comma-separated words that trigger the bot at the start of a group message.
+TRIGGER_KEYWORDS = "小幫手"
+
+# Secrets (never committed):
+#   wrangler secret put LINE_CHANNEL_SECRET
+#   wrangler secret put LINE_CHANNEL_ACCESS_TOKEN
+#   wrangler secret put AGENT_SHARED_SECRET
