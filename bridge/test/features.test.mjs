@@ -30,14 +30,14 @@ function ev({ source, text = 'hi', mentionSelf = false, id, replyToken, type = '
 const group = (groupId, userId = 'U_MEMBER') => ({ type: 'group', groupId, userId });
 const owner = (groupId) => group(groupId, OWNER);
 
-function setup({ config = baseConfig(), reply } = {}) {
+function setup({ config = baseConfig(), reply, wrapStore = (x) => x } = {}) {
   let t = T0;
   const calls = [];
   const line = {
     reply: async (token, messages) => { calls.push({ token, text: messages[0].text }); return reply ? reply() : { status: 200, body: {} }; },
     loading: async () => ({ status: 200 }),
   };
-  const bridge = createBridge({ store: memoryStore(config), env, line, now: () => t });
+  const bridge = createBridge({ store: wrapStore(memoryStore(config)), env, line, now: () => t });
   const agentHeaders = { Authorization: `Bearer ${env.AGENT_SHARED_SECRET}`, 'Content-Type': 'application/json' };
   const agent = async (method, path, body) => {
     const res = await bridge.fetch(new Request(`http://x${path}`, { method, headers: agentHeaders, body: body ? JSON.stringify(body) : undefined }));
@@ -372,6 +372,18 @@ for (const [name, reply] of [
     assert.equal((await s.agent('GET', '/agent/quota')).body.reply, 0, 'failed replies are not counted');
   });
 }
+
+test('direct reply: a failing context append never fails the webhook', async () => {
+  const s = setup({
+    wrapStore: (st) => ({ ...st, appendContext: async (k, e, cap) => { if (e.userId === 'bot') throw new Error('storage down'); return st.appendContext(k, e, cap); } }),
+  });
+  const fast = await s.deliver(ask('小幫手 現在幾點'));
+  assert.equal(fast.status, 200);
+  assert.equal(fast.outcome[0].fast, 'time');
+  const bind = await s.deliver(ev({ source: owner('C_NEW'), text: '小幫手綁定群組' }));
+  assert.equal(bind.status, 200);
+  assert.equal((await s.groups()).C_NEW.enabled, true);
+});
 
 test('review additions: mention with punctuation, extra date phrasings', () => {
   const t = Date.parse('2026-12-25T17:30:00Z');

@@ -16,7 +16,7 @@ LINE  <--reply/push--  bridge  <--POST /agent/reply--  agent
 - **Owner 1:1.** Direct messages reach the agent only when they come from the owner.
 - **Fast lane.** The bridge answers simple time and date questions itself, without waking the agent.
 - **Busy lock.** While one message is queued or in progress, the bridge answers new ones with a short busy reply.
-- **Group context.** Each pulled message carries the recent text messages from the same group, oldest first.
+- **Group context.** Each pulled message carries the recent text messages from the same group, oldest first, including what the bot itself sent (`userId: "bot"`).
 - **Task tracking.** The agent creates and updates tasks for each group. Open tasks ride along with each pulled message.
 - **Proactive push.** The agent can push to an enabled group or to the owner. The bridge counts push cost by member count against a monthly limit and refuses a push that would exceed it.
 - **Reply first.** Answers use the free reply token while it is valid. The bridge falls back to a paid push only when the agent asks for it.

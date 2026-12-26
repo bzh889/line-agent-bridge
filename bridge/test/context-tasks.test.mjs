@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { register } from 'node:module';
-import { lineSignature, createBridge } from '../src/core.mjs';
+import { lineSignature, createBridge, BOT_USER_ID } from '../src/core.mjs';
 import { memoryStore } from '../src/store-memory.mjs';
 
 register('data:text/javascript,' + encodeURIComponent(`
@@ -65,11 +65,11 @@ const msg = ({ source, text = 'hi', ts = T0, id }) => {
 const inGroup = (groupId, userId = 'U_MEMBER') => ({ type: 'group', groupId, userId });
 const trigger = (groupId, ts, extra = {}) => msg({ source: inGroup(groupId), text: '小幫手 hello', ts, ...extra });
 
-function setup(makeStore, { config = baseConfig(), opts = {}, members = 10, push } = {}) {
+function setup(makeStore, { config = baseConfig(), opts = {}, members = 10, push, reply } = {}) {
   let t = T0;
   const pushes = [];
   const line = {
-    reply: async () => ({ status: 200, body: {} }),
+    reply: async (token, messages) => (reply ? reply(token, messages) : { status: 200, body: {} }),
     loading: async () => ({ status: 200 }),
     memberCount: async () => (members === null ? { status: 500, body: null } : { status: 200, body: { count: members } }),
     push: async (to, messages) => { pushes.push({ to, messages }); return push ? push() : { status: 200, body: {} }; },
@@ -92,6 +92,24 @@ function setup(makeStore, { config = baseConfig(), opts = {}, members = 10, push
     pull: async () => (await call('GET', '/agent/pull?wait=0')).body.items,
     ack: (id) => call('POST', '/agent/ack', { id }),
   };
+}
+
+const sentIds = (...ids) => ({ sentMessages: ids.map((id) => ({ id })) });
+const text = (t) => ({ type: 'text', text: t });
+
+// Pull the first queued item (a triggered question), then move the clock so bot timestamps are distinct.
+async function asked(s, gid = 'C_ON') {
+  await s.deliver(trigger(gid, T0 + 1));
+  const [item] = await s.pull();
+  s.advance(10);
+  return item;
+}
+// Finish the open item, ask again later, and return the bot entries the agent would see.
+async function botContext(s, item, gid = 'C_ON', ts = T0 + 1000) {
+  if (item) await s.ack(item.id);
+  await s.deliver(trigger(gid, ts));
+  const [next] = await s.pull();
+  return next.context.filter((e) => e.userId === BOT_USER_ID);
 }
 
 for (const [name, makeStore] of Object.entries(stores)) {
@@ -269,5 +287,152 @@ for (const [name, makeStore] of Object.entries(stores)) {
     const [item] = await s.pull();
     assert.equal(item.kind, 'join');
     assert.ok(!('context' in item) && !('tasks' in item));
+  });
+
+  // ---- the bot's own messages in the context buffer ------------------------------
+
+  t('reply 200: bot entry with LINE id lands in the next item context', async (mk) => {
+    const s = setup(mk, { reply: () => ({ status: 200, body: sentIds('S1') }) });
+    const item = await asked(s);
+    const r = await s.call('POST', '/agent/reply', { id: item.id, messages: [text('答案')] });
+    assert.equal(r.status, 200);
+    assert.deepEqual(await botContext(s, null), [{ userId: 'bot', text: '答案', timestamp: T0 + 10, messageId: 'S1' }]);
+  });
+
+  t('reply 200 without sentMessages: messageId is null', async (mk) => {
+    const s = setup(mk);
+    const item = await asked(s);
+    await s.call('POST', '/agent/reply', { id: item.id, messages: [text('答案')] });
+    assert.deepEqual(await botContext(s, null), [{ userId: 'bot', text: '答案', timestamp: T0 + 10, messageId: null }]);
+  });
+
+  t('two null-id bot messages at the same timestamp both survive, in order', async (mk) => {
+    const s = setup(mk);
+    for (const x of ['one', 'two', 'three']) {
+      assert.equal((await s.call('POST', '/agent/push', { userId: OWNER, messages: [text(x)] })).status, 200);
+    }
+    await s.deliver(msg({ source: { type: 'user', userId: OWNER }, text: '再問', ts: T0 + 5 }));
+    const [item] = await s.pull();
+    assert.deepEqual(item.context.map((e) => [e.userId, e.text, e.timestamp]), [['bot', 'one', T0], ['bot', 'two', T0], ['bot', 'three', T0]]);
+  });
+
+  t('multi-message reply: one entry each in order; non-text without altText skipped; ids stay paired', async (mk) => {
+    const s = setup(mk, { reply: () => ({ status: 200, body: sentIds('S1', 'S2', 'S3', 'S4') }) });
+    const item = await asked(s);
+    await s.call('POST', '/agent/reply', {
+      id: item.id,
+      messages: [text('a'), { type: 'sticker', packageId: '1', stickerId: '2' }, { type: 'flex', altText: 'card', contents: {} }, text('d')],
+    });
+    assert.deepEqual((await botContext(s, null)).map((e) => [e.text, e.messageId]), [['a', 'S1'], ['card', 'S3'], ['d', 'S4']]);
+  });
+
+  t('reply failed + allowPush push ok: exactly one entry', async (mk) => {
+    const s = setup(mk, { reply: () => ({ status: 400, body: {} }), push: () => ({ status: 200, body: sentIds('P1') }) });
+    const item = await asked(s);
+    const r = await s.call('POST', '/agent/reply', { id: item.id, messages: [text('補推')], allowPush: true });
+    assert.equal(r.body.result.via, 'push');
+    assert.deepEqual(await botContext(s, null), [{ userId: 'bot', text: '補推', timestamp: T0 + 10, messageId: 'P1' }]);
+  });
+
+  t('reply expired + allowPush push ok: one entry', async (mk) => {
+    const s = setup(mk);
+    const item = await asked(s);
+    s.advance(60_000);
+    const r = await s.call('POST', '/agent/reply', { id: item.id, messages: [text('晚了')], allowPush: true });
+    assert.equal(r.body.result.via, 'push');
+    assert.deepEqual((await botContext(s, null, 'C_ON', T0 + 100_000)).map((e) => e.text), ['晚了']);
+  });
+
+  t('nothing delivered: reply failed without push, or push failed too -> no entry', async (mk) => {
+    const a = setup(mk, { reply: () => ({ status: 400, body: {} }) });
+    const itemA = await asked(a);
+    assert.equal((await a.call('POST', '/agent/reply', { id: itemA.id, messages: [text('x')] })).status, 502);
+    assert.deepEqual(await botContext(a, itemA), []);
+
+    const b = setup(mk, { reply: () => ({ status: 400, body: {} }), push: () => ({ status: 500, body: 'boom' }) });
+    const itemB = await asked(b);
+    assert.equal((await b.call('POST', '/agent/reply', { id: itemB.id, messages: [text('x')], allowPush: true })).status, 502);
+    assert.deepEqual(await botContext(b, itemB), []);
+  });
+
+  t('/agent/push: group goes to group context, owner userId to the owner context', async (mk) => {
+    const s = setup(mk, { push: () => ({ status: 200, body: sentIds('P1') }) });
+    await s.call('POST', '/agent/push', { groupId: 'C_ON', messages: [text('to group')] });
+    await s.call('POST', '/agent/push', { userId: OWNER, messages: [text('to owner')] });
+    assert.deepEqual(await botContext(s, null), [{ userId: 'bot', text: 'to group', timestamp: T0, messageId: 'P1' }]);
+
+    const o = setup(mk, { push: () => ({ status: 200, body: sentIds('P2') }) });
+    await o.call('POST', '/agent/push', { userId: OWNER, messages: [text('to owner')] });
+    await o.deliver(msg({ source: { type: 'user', userId: OWNER }, text: '再問', ts: T0 + 5 }));
+    const [dm] = await o.pull();
+    assert.deepEqual(dm.context.map((e) => [e.userId, e.text]), [['bot', 'to owner']]);
+  });
+
+  t('/agent/push: failed push, limit and unavailable member count leave no entry', async (mk) => {
+    const m = [text('x')];
+    const failed = setup(mk, { push: () => ({ status: 500, body: 'boom' }) });
+    assert.equal((await failed.call('POST', '/agent/push', { groupId: 'C_ON', messages: m })).status, 502);
+    assert.deepEqual(await botContext(failed, null), []);
+
+    const over = setup(mk, { members: 201 });
+    assert.equal((await over.call('POST', '/agent/push', { groupId: 'C_ON', messages: m })).status, 429);
+    assert.deepEqual(await botContext(over, null), []);
+
+    const unknown = setup(mk, { members: null });
+    assert.equal((await unknown.call('POST', '/agent/push', { groupId: 'C_ON', messages: m })).status, 502);
+    assert.deepEqual(await botContext(unknown, null), []);
+  });
+
+  t('direct replies (fast lane, bind, busy) are buffered', async (mk) => {
+    const fast = setup(mk);
+    await fast.deliver(msg({ source: inGroup('C_ON'), text: '小幫手 現在幾點', ts: T0 }));
+    assert.deepEqual((await botContext(fast, null)).map((e) => e.text), ['現在是 18:00（台北時間）']);
+
+    const bind = setup(mk);
+    await bind.deliver(msg({ source: { type: 'group', groupId: 'C_NEW', userId: OWNER }, text: '小幫手綁定群組', ts: T0 }));
+    assert.deepEqual((await botContext(bind, null, 'C_NEW')).map((e) => e.text), ['已綁定，這個群組可以呼叫我了。以關鍵字開頭或 @ 提及我即可。']);
+
+    const busy = setup(mk);
+    const first = await asked(busy);
+    await busy.deliver(trigger('C_ON', T0 + 2));
+    assert.deepEqual((await botContext(busy, first)).map((e) => e.text), ['忙線中，請稍後再問一次。']);
+  });
+
+  t('direct reply with non-200 or throwing LINE: not buffered, webhook still 200', async (mk) => {
+    for (const reply of [() => ({ status: 400, body: {} }), () => { throw new Error('down'); }]) {
+      const s = setup(mk, { reply });
+      const out = await s.deliver(msg({ source: inGroup('C_ON'), text: '小幫手 現在幾點', ts: T0 }));
+      assert.equal(out[0].fast, 'time');
+      assert.deepEqual(await botContext(s, null), []);
+    }
+  });
+
+  t('a failing context append does not fail a delivered reply or push', async (mk) => {
+    const broken = (config) => {
+      const st = mk(config);
+      return { ...st, appendContext: async (k, e, cap) => { if (e.userId === BOT_USER_ID) throw new Error('storage down'); return st.appendContext(k, e, cap); } };
+    };
+    const s = setup(broken);
+    const p = await s.call('POST', '/agent/push', { groupId: 'C_ON', messages: [text('hi')] });
+    assert.equal(p.status, 200);
+    assert.equal(s.pushes.length, 1);
+    const item = await asked(s);
+    const r = await s.call('POST', '/agent/reply', { id: item.id, messages: [text('答案')] });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.result.via, 'reply');
+    assert.equal((await s.call('POST', '/agent/reply', { id: item.id, messages: [text('答案')] })).status, 409);
+  });
+
+  t('member redelivery dedup still holds next to bot entries', async (mk) => {
+    let n = 0;
+    const s = setup(mk, { push: () => ({ status: 200, body: sentIds(`P${++n}`) }) });
+    const a = msg({ source: inGroup('C_ON'), text: '大家午安', ts: T0 + 1, id: 'M_A' });
+    await s.deliver(a);
+    await s.call('POST', '/agent/push', { groupId: 'C_ON', messages: [text('hi')] });
+    await s.call('POST', '/agent/push', { groupId: 'C_ON', messages: [text('hi again')] });
+    await s.deliver(a);
+    await s.deliver(trigger('C_ON', T0 + 1000));
+    const [item] = await s.pull();
+    assert.deepEqual(item.context.map((e) => [e.userId, e.text]), [['bot', 'hi'], ['bot', 'hi again'], ['U_MEMBER', '大家午安']]);
   });
 }

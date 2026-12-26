@@ -11,6 +11,9 @@
 //              pulled message items gain context (ContextEntry[], oldest first, excludes the
 //              triggering message) and tasks (open Task[] for the same context key).
 //   ContextEntry { userId, text, timestamp, messageId }   buffered per key (groupId, or owner userId for 1:1)
+//              The bot's own sent messages are entries too: userId = BOT_USER_ID, timestamp = send time,
+//              messageId = LINE's sent-message id, or null when LINE did not return one (null ids are
+//              never deduped).
 //   Task     { id, groupId, title, status, note, createdAt, updatedAt }
 //              groupId = context key; status keys of TASK_STATUS
 //
@@ -28,6 +31,8 @@
 //   GET  /agent/quota       reply/push counters for the month
 
 const enc = new TextEncoder();
+
+export const BOT_USER_ID = 'bot';
 
 export const DEFAULTS = {
   replyWindowMs: 50_000, // LINE guarantees ~1 min; keep a safety margin
@@ -257,12 +262,32 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     return env.OWNER_USER_ID ? { ...c, ownerUserId: env.OWNER_USER_ID } : c;
   };
 
+  // Buffer what the bot just said, one entry per message with text or altText, in send order.
+  // body = LINE's send response; sentMessages[i].id pairs with messages[i].
+  // Best effort: the message is already out, and an error here would invite the agent to resend it.
+  async function recordSent(key, messages, body) {
+    const sent = Array.isArray(body?.sentMessages) ? body.sentMessages : [];
+    const timestamp = now();
+    try {
+      for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        const text = m?.type === 'text' ? m.text : m?.altText;
+        if (typeof text !== 'string') continue;
+        await store.appendContext(key, { userId: BOT_USER_ID, text, timestamp, messageId: sent[i]?.id ?? null }, o.contextBufferSize);
+      }
+    } catch { /* context is a convenience; delivery already succeeded */ }
+  }
+
   // Direct replies must never fail the webhook; the token is single use.
-  async function directReply(replyToken, text) {
+  async function directReply(replyToken, text, key) {
     if (!replyToken) return;
     try {
-      const r = await line.reply(replyToken, [{ type: 'text', text }]);
-      if (r.status === 200) await store.addQuota(monthKey(now()), 'reply', 1);
+      const messages = [{ type: 'text', text }];
+      const r = await line.reply(replyToken, messages);
+      if (r.status === 200) {
+        await store.addQuota(monthKey(now()), 'reply', 1);
+        await recordSent(key, messages, r.body);
+      }
     } catch { /* LINE down or token rejected: nothing more to do */ }
   }
 
@@ -285,21 +310,22 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
       if (c.action === 'bind') {
         await store.putGroup(c.groupId, { enabled: c.enabled });
         config = await loadConfig(); // later events in this batch see the new state
-        await directReply(c.replyToken, c.enabled ? BOUND_TEXT : UNBOUND_TEXT);
+        await directReply(c.replyToken, c.enabled ? BOUND_TEXT : UNBOUND_TEXT, c.groupId);
         outcome.push({ id: ev.webhookEventId, bound: c.enabled });
         continue;
       }
       if (c.action === 'register') await store.registerGroup(c.groupId, c.item.group);
       if (c.item.kind === 'message') {
         const fast = fastAnswer(c.query, receivedAt);
+        const key = c.item.source.groupId ?? c.item.source.userId;
         if (fast) {
-          await directReply(c.item.replyToken, fast);
+          await directReply(c.item.replyToken, fast, key);
           outcome.push({ id: c.item.id, fast: fastKind(c.query) });
           continue;
         }
         if (await store.get(c.item.id)) { outcome.push({ id: c.item.id, queued: false, kind: c.item.kind }); continue; }
         if (await store.hasActiveMessage(receivedAt - o.busyWindowMs)) {
-          await directReply(c.item.replyToken, BUSY_TEXT);
+          await directReply(c.item.replyToken, BUSY_TEXT, key);
           outcome.push({ id: c.item.id, busy: true });
           continue;
         }
@@ -362,7 +388,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     const r = await line.push(to, messages);
     if (r.status !== 200) return { sent: false, kind: 'failed', push: `failed ${r.status}`, body: r.body };
     await store.addQuota(month, 'pushPoints', cost);
-    return { sent: true, cost, status: r.status, warn: used + cost >= o.pushWarnAt };
+    return { sent: true, cost, status: r.status, warn: used + cost >= o.pushWarnAt, body: r.body };
   }
 
   async function push(req) {
@@ -381,6 +407,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
       return json(403, { error: 'userId is not the owner' });
     }
     const p = await quotaPush(groupId ?? userId, messages);
+    if (p.sent) await recordSent(groupId ?? userId, messages, p.body);
     const quota = await store.getQuota(monthKey(now()));
     if (p.sent) return json(200, { result: { via: 'push', cost: p.cost, status: p.status, warn: p.warn }, quota });
     const { sent, kind, ...result } = p;
@@ -416,11 +443,13 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     const month = monthKey(t);
     const to = item.source.groupId ?? item.source.userId;
     let result;
+    let sentBody = null;
 
     if (item.replyToken && t - item.lineTimestamp < o.replyWindowMs) {
       const r = await line.reply(item.replyToken, messages);
       if (r.status === 200) {
         await store.addQuota(month, 'reply', 1);
+        sentBody = r.body;
         result = { via: 'reply', status: r.status };
       } else {
         result = { via: 'reply-failed', status: r.status, body: r.body };
@@ -431,12 +460,16 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
 
     if (result.via !== 'reply' && allowPush) {
       const p = await quotaPush(to, messages);
+      if (p.sent) sentBody = p.body;
       if (p.sent) result = { via: 'push', cost: p.cost, status: p.status, warn: p.warn };
       else result = { ...result, push: p.push, ...(p.body !== undefined ? { body: p.body } : {}) };
     }
 
     const delivered = result.via === 'reply' || result.via === 'push';
-    if (delivered) await store.complete(id, result);
+    if (delivered) {
+      await store.complete(id, result);
+      await recordSent(to, messages, sentBody);
+    }
     return json(delivered ? 200 : 502, { result, quota: await store.getQuota(month) });
   }
 
