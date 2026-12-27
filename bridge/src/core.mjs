@@ -5,7 +5,12 @@
 //   Config   { ownerUserId, groups: { [groupId]: GroupConfig } }
 //   GroupConfig { enabled, trigger: 'mention' | 'all', features: string[], note }
 //   Item     { id, kind: 'message' | 'join' | 'leave', source, text, replyToken,
-//              lineTimestamp, receivedAt, group, triggeredBy }
+//              lineTimestamp, receivedAt, group, triggeredBy, deadline }
+//              deadline = receivedAt + itemDeadlineMs for messages, null for join/leave; absent
+//              (legacy data) never expires. Past it, an unfinished item is completed with
+//              result { via: 'expired' } the first time anyone looks at it.
+//              Stored items also carry status 'queued' | 'leased' | 'done', leaseUntil, result
+//              (result.via: 'reply' | 'push' | 'none' | 'expired') and, once done, doneAt.
 //              group = GroupConfig snapshot or null; triggeredBy (messages only) =
 //              'keyword' | 'mention' | 'all' | 'owner'. Message items also carry messageId;
 //              pulled message items gain context (ContextEntry[], oldest first, excludes the
@@ -21,7 +26,9 @@
 //   POST /webhook          LINE -> bridge (X-Line-Signature)
 //   GET  /agent/pull        the agent long-poll, leases queued items (Bearer AGENT_SHARED_SECRET)
 //   POST /agent/reply       the agent answer -> LINE reply (push fallback only when asked)
-//   POST /agent/push        proactive push {groupId|userId, messages}; same monthly quota as reply fallback
+//   POST /agent/push        proactive push {groupId|userId, messages, id?}; same monthly quota as reply fallback;
+//                           id = item to answer by push (refused once the item is done or expired)
+//   GET  /agent/items/:id   lifecycle of one item (see itemView)
 //   POST /agent/ack         the agent finished an item without replying
 //   GET  /agent/groups      list group configs
 //   PUT  /agent/groups/:id  update one group config (owner's decision, relayed by the agent)
@@ -46,6 +53,8 @@ export const DEFAULTS = {
   busyWindowMs: 90_000,
   contextBufferSize: 200, // text messages kept per group / owner 1:1
   contextAttach: 50, // newest of those attached to each pulled item
+  // A message item still unanswered this long after arrival is expired: late answers are refused.
+  itemDeadlineMs: 120_000,
 };
 
 // status -> closed
@@ -224,6 +233,29 @@ function safeJson(t) {
   try { return JSON.parse(t); } catch { return t; }
 }
 
+// ---- item lifecycle (pure) -----------------------------------------------
+
+const DONE_STATUS = { reply: 'replied', push: 'pushed', none: 'acked', expired: 'expired' };
+
+// Public view of a stored item. Never exposes text, replyToken, source or context.
+export function itemView(it, t) {
+  let status;
+  if (it.status === 'done') status = DONE_STATUS[it.result?.via] ?? 'acked';
+  else if (it.status === 'leased' && it.leaseUntil > t) status = 'leased';
+  else status = 'queued';
+  return {
+    id: it.id,
+    kind: it.kind,
+    status,
+    via: status === 'replied' || status === 'pushed' ? it.result.via : null,
+    createdAt: it.receivedAt,
+    deadline: it.deadline ?? null,
+    completedAt: it.doneAt ?? null,
+    leaseUntil: status === 'leased' ? it.leaseUntil : null,
+    result: it.result ?? null,
+  };
+}
+
 // ---- HTTP handler --------------------------------------------------------
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -330,6 +362,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
           continue;
         }
       }
+      c.item.deadline = c.item.kind === 'message' ? receivedAt + o.itemDeadlineMs : null;
       const fresh = await store.enqueue(c.item);
       outcome.push({ id: c.item.id, queued: fresh, kind: c.item.kind });
       if (fresh && c.item.kind === 'message' && c.item.source.type === 'user') {
@@ -341,16 +374,38 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     return json(200, { outcome });
   }
 
+  // Overdue items become terminal the first time anyone looks at them.
+  async function loadItem(id, { holding = false } = {}) {
+    const item = await store.get(id);
+    if (!item || item.status === 'done' || item.deadline == null || now() < item.deadline) return item;
+    if (!holding && inflight.has(id)) return item; // a send accepted before the deadline is still running
+    await store.complete(id, { via: 'expired' }, now());
+    return store.get(id);
+  }
+
+  const doneConflict = (item, answered) => (
+    item.result?.via === 'expired'
+      ? json(409, { error: 'item expired', result: item.result })
+      : json(409, { error: answered, result: item.result })
+  );
+
   async function pull(url) {
     const num = (k, d) => { const v = Number(url.searchParams.get(k) ?? d); return Number.isFinite(v) && v >= 0 ? v : d; };
     const max = Math.min(Math.floor(num('max', 10)), 50) || 1;
     const wait = Math.min(num('wait', o.pullWaitMs), o.pullWaitMs);
-    const items = await store.lease(max, o.leaseMs, wait, now);
+    for (const id of await store.listOverdue(now())) await loadItem(id);
+    const leased = await store.lease(max, o.leaseMs, wait, now);
+    // A lapsed lease can be picked up after a long wait, past its deadline.
+    const items = [];
+    for (const it of leased) {
+      if (it.deadline != null && now() >= it.deadline) await loadItem(it.id);
+      else items.push(it);
+    }
     const t = now();
     return json(200, {
       now: t,
       items: await Promise.all(items.map(async (it) => {
-        const out = { ...it, replyDeadline: it.lineTimestamp + o.replyWindowMs };
+        const out = { ...it, replyDeadline: it.lineTimestamp + o.replyWindowMs, ageMs: t - it.receivedAt };
         if (it.kind !== 'message') return out;
         const key = it.source.groupId ?? it.source.userId;
         const ctx = await store.getContext(key, o.contextAttach + 1, it.lineTimestamp);
@@ -392,7 +447,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
   }
 
   async function push(req) {
-    const { groupId, userId, messages } = (await readJson(req)) ?? {};
+    const { groupId, userId, messages, id } = (await readJson(req)) ?? {};
     if (!Array.isArray(messages) || messages.length === 0 || messages.length > 5) {
       return json(400, { error: 'messages must be 1..5 LINE message objects' });
     }
@@ -400,18 +455,41 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     if (hasG === hasU || (hasG && typeof groupId !== 'string') || (hasU && typeof userId !== 'string')) {
       return json(400, { error: 'give exactly one of groupId, userId' });
     }
+    if (id === undefined || id === null) return pushTo(groupId ?? userId, hasG, messages, null);
+    if (typeof id !== 'string') return json(400, { error: 'id must be an item id' });
+    if (inflight.has(id)) return json(409, { error: 'reply already in flight' });
+    inflight.add(id);
+    try {
+      const item = await loadItem(id, { holding: true });
+      if (!item) return json(404, { error: 'unknown item' });
+      if (item.status === 'done') return doneConflict(item, 'already answered');
+      if (item.kind !== 'message') return json(403, { error: `cannot answer a ${item.kind} event` });
+      if ((groupId ?? userId) !== (item.source.groupId ?? item.source.userId)) {
+        return json(400, { error: 'groupId/userId is not the destination of this item' });
+      }
+      return await pushTo(groupId ?? userId, hasG, messages, id);
+    } finally {
+      inflight.delete(id);
+    }
+  }
+
+  async function pushTo(to, isGroup, messages, itemId) {
     const config = await loadConfig();
-    if (hasG) {
-      if (!config.groups[groupId]?.enabled) return json(403, { error: 'group not enabled' });
-    } else if (!config.ownerUserId || userId !== config.ownerUserId) {
+    if (isGroup) {
+      if (!config.groups[to]?.enabled) return json(403, { error: 'group not enabled' });
+    } else if (!config.ownerUserId || to !== config.ownerUserId) {
       return json(403, { error: 'userId is not the owner' });
     }
-    const p = await quotaPush(groupId ?? userId, messages);
-    if (p.sent) await recordSent(groupId ?? userId, messages, p.body);
+    const p = await quotaPush(to, messages);
+    const result = p.sent ? { via: 'push', cost: p.cost, status: p.status, warn: p.warn } : null;
+    if (p.sent) {
+      if (itemId) await store.complete(itemId, result, now());
+      await recordSent(to, messages, p.body);
+    }
     const quota = await store.getQuota(monthKey(now()));
-    if (p.sent) return json(200, { result: { via: 'push', cost: p.cost, status: p.status, warn: p.warn }, quota });
-    const { sent, kind, ...result } = p;
-    return json(kind === 'limit' ? 429 : 502, { result, quota });
+    if (p.sent) return json(200, { result, quota });
+    const { sent, kind, ...rest } = p;
+    return json(kind === 'limit' ? 429 : 502, { result: rest, quota });
   }
 
   async function reply(req) {
@@ -429,9 +507,9 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
   }
 
   async function replyOnce(id, messages, allowPush) {
-    const item = await store.get(id);
+    const item = await loadItem(id, { holding: true });
     if (!item) return json(404, { error: 'unknown item' });
-    if (item.status === 'done') return json(409, { error: 'already answered', result: item.result });
+    if (item.status === 'done') return doneConflict(item, 'already answered');
     if (item.kind !== 'message') return json(403, { error: `cannot answer a ${item.kind} event` });
     if (item.source.groupId) {
       // Re-check now: the group may have been disabled after the item was queued.
@@ -467,7 +545,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
 
     const delivered = result.via === 'reply' || result.via === 'push';
     if (delivered) {
-      await store.complete(id, result);
+      await store.complete(id, result, now());
       await recordSent(to, messages, sentBody);
     }
     return json(delivered ? 200 : 502, { result, quota: await store.getQuota(month) });
@@ -503,11 +581,16 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
 
   async function ack(req) {
     const { id, note = 'no reply' } = await readJson(req);
-    const item = await store.get(id);
+    const item = await loadItem(id);
     if (!item) return json(404, { error: 'unknown item' });
-    if (item.status === 'done') return json(409, { error: 'already finished', result: item.result });
-    await store.complete(id, { via: 'none', note });
+    if (item.status === 'done') return doneConflict(item, 'already finished');
+    await store.complete(id, { via: 'none', note }, now());
     return json(200, { ok: true });
+  }
+
+  async function getItem(id) {
+    const item = await loadItem(id);
+    return item ? json(200, { item: itemView(item, now()) }) : json(404, { error: 'unknown item' });
   }
 
   async function putGroup(req, groupId) {
@@ -547,6 +630,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     if (req.method === 'PUT' && p.startsWith('/agent/tasks/')) return updateTask(req, decodeURIComponent(p.slice('/agent/tasks/'.length)));
     if (req.method === 'GET' && p === '/agent/tasks') return json(200, { tasks: await openTasks(url.searchParams.get('groupId') || undefined) });
     if (req.method === 'POST' && p === '/agent/ack') return ack(req);
+    if (req.method === 'GET' && p.startsWith('/agent/items/')) return getItem(decodeURIComponent(p.slice('/agent/items/'.length)));
     if (req.method === 'GET' && p === '/agent/groups') return json(200, (await store.getConfig()).groups);
     if (req.method === 'PUT' && p.startsWith('/agent/groups/')) return putGroup(req, decodeURIComponent(p.slice('/agent/groups/'.length)));
     if (req.method === 'GET' && p === '/agent/quota') return json(200, await store.getQuota(monthKey(now())));

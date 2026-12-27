@@ -2,41 +2,10 @@
 // memory store and the real Durable Object store (over a Map-backed fake storage).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { register } from 'node:module';
 import { lineSignature, createBridge, BOT_USER_ID } from '../src/core.mjs';
 import { memoryStore } from '../src/store-memory.mjs';
-
-register('data:text/javascript,' + encodeURIComponent(`
-export async function resolve(spec, ctx, next) {
-  if (spec === 'cloudflare:workers') return { url: 'stub:cloudflare-workers', shortCircuit: true };
-  return next(spec, ctx);
-}
-export async function load(url, ctx, next) {
-  if (url === 'stub:cloudflare-workers') {
-    return { format: 'module', shortCircuit: true,
-      source: 'export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }' };
-  }
-  return next(url, ctx);
-}`));
-const { BridgeQueue } = await import('../src/worker.mjs');
-
-function fakeStorage() {
-  const m = new Map();
-  return {
-    async get(k) { return m.has(k) ? structuredClone(m.get(k)) : undefined; },
-    async put(a, v) {
-      if (typeof a === 'string') m.set(a, structuredClone(v));
-      else for (const [k, x] of Object.entries(a)) m.set(k, structuredClone(x));
-    },
-    async delete(k) { for (const x of Array.isArray(k) ? k : [k]) m.delete(x); },
-    async list({ prefix = '', start, end, reverse = false, limit } = {}) {
-      let keys = [...m.keys()].filter((k) => k.startsWith(prefix) && (start === undefined || k >= start) && (end === undefined || k < end)).sort();
-      if (reverse) keys.reverse();
-      if (limit !== undefined) keys = keys.slice(0, limit);
-      return new Map(keys.map((k) => [k, structuredClone(m.get(k))]));
-    },
-  };
-}
+import { durableStore } from '../src/store-durable.mjs';
+import { fakeStorage } from './fake-storage.mjs';
 
 const env = {
   LINE_CHANNEL_SECRET: 'PLACEHOLDER_CHANNEL_SECRET',
@@ -51,7 +20,7 @@ const baseConfig = () => ({ ownerUserId: OWNER, groups: { C_ON: grp(true), C_OFF
 
 const stores = {
   memory: (config) => memoryStore(config),
-  'durable object': (config) => new BridgeQueue({ storage: fakeStorage() }, { ...env, INITIAL_CONFIG: JSON.stringify(config) }).store(),
+  'durable object': (config) => durableStore(fakeStorage(), { initialConfig: () => structuredClone(config) }),
 };
 
 let seq = 0;

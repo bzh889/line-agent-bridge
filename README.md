@@ -20,6 +20,7 @@ LINE  <--reply/push--  bridge  <--POST /agent/reply--  agent
 - **Task tracking.** The agent creates and updates tasks for each group. Open tasks ride along with each pulled message.
 - **Proactive push.** The agent can push to an enabled group or to the owner. The bridge counts push cost by member count against a monthly limit and refuses a push that would exceed it.
 - **Reply first.** Answers use the free reply token while it is valid. The bridge falls back to a paid push only when the agent asks for it.
+- **Item deadline.** A message item not answered within 120 seconds of arrival is marked expired. The bridge refuses a reply, ack, or push for an expired item. It only marks and refuses. It sends no LINE message on expiry. Join and leave items never expire. Pulled items carry `deadline` and `ageMs`.
 - **Queue safety.** The bridge verifies the LINE signature, drops redelivered events, and leases each item so an unanswered one is delivered again.
 
 ## Layout
@@ -27,7 +28,8 @@ LINE  <--reply/push--  bridge  <--POST /agent/reply--  agent
 | Path | Purpose |
 |---|---|
 | `bridge/src/core.mjs` | Filtering, queue logic, and HTTP routes. Web-standard APIs only. |
-| `bridge/src/worker.mjs` | Cloudflare Workers entry and the Durable Object store |
+| `bridge/src/worker.mjs` | Cloudflare Workers entry |
+| `bridge/src/store-durable.mjs` | The Durable Object store, taking a storage object so tests can fake it |
 | `bridge/src/node-server.mjs` | The same bridge on plain Node, with an in-memory store |
 | `bridge/agent/pickup.mjs` | Agent-side client that long-polls and runs a command for each item |
 | `bridge/agent/reply.mjs` | Agent-side CLI to reply, acknowledge, or push |
@@ -112,10 +114,11 @@ The Node server also reads `PORT` (default `8787`) and `LINE_API_BASE`.
 
 | Route | Purpose |
 |---|---|
-| `GET /agent/pull?wait=<ms>&max=<n>` | Long-poll and lease queued items |
+| `GET /agent/pull?wait=<ms>&max=<n>` | Long-poll and lease queued items. Each item has `deadline`, `replyDeadline`, and `ageMs` |
 | `POST /agent/reply` | Answer an item: `{id, messages, allowPush?}` |
 | `POST /agent/ack` | Finish an item without answering: `{id, note?}` |
-| `POST /agent/push` | Proactive push: `{groupId or userId, messages}` |
+| `POST /agent/push` | Push: `{groupId or userId, messages, id?}`. With `id`, the push answers that item and is refused once the item is done or expired |
+| `GET /agent/items/:id` | Lifecycle of one item: `status` is `queued`, `leased`, `replied`, `pushed`, `acked`, or `expired` |
 | `GET /agent/groups` | List group configs |
 | `PUT /agent/groups/:id` | Update a group: `{enabled?, trigger?, features?, note?}` |
 | `POST /agent/tasks` | Create a task: `{groupId, title, status?, note?}` |

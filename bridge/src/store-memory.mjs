@@ -59,14 +59,19 @@ export function memoryStore(initialConfig) {
       }
       return false;
     },
-    async complete(id, result) {
+    async complete(id, result, at) {
       const it = items.get(id);
       it.status = 'done';
       it.result = result;
+      it.doneAt = at;
+    },
+    async listOverdue(t) {
+      return [...items.values()].filter((it) => it.status !== 'done' && it.deadline != null && it.deadline <= t).map((it) => it.id);
     },
     async appendContext(key, entry, cap) {
       const buf = contexts.get(key) ?? [];
-      if (!buf.some((e) => e.messageId === entry.messageId)) buf.push(entry);
+      // null ids (the bot's own messages) are never deduped; sort is stable, so ties keep insertion order
+      if (entry.messageId === null || !buf.some((e) => e.messageId === entry.messageId)) buf.push(entry);
       buf.sort((a, b) => a.timestamp - b.timestamp);
       contexts.set(key, buf.slice(-cap));
     },
@@ -88,6 +93,6 @@ export function memoryStore(initialConfig) {
 }
 
 function publicItem(it) {
-  const { status, leaseUntil, result, ...rest } = it;
+  const { status, leaseUntil, result, doneAt, ...rest } = it;
   return structuredClone(rest);
 }
