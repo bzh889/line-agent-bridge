@@ -2,7 +2,7 @@
 // Every scenario runs against the memory store and the Durable Object store (fake storage).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lineSignature, createBridge, itemView } from '../src/core.mjs';
+import { lineSignature, createBridge, itemView, withQuote } from '../src/core.mjs';
 import { memoryStore } from '../src/store-memory.mjs';
 import { durableStore } from '../src/store-durable.mjs';
 import { fakeStorage } from './fake-storage.mjs';
@@ -26,11 +26,11 @@ const stores = {
 };
 
 let seq = 0;
-const msg = ({ source = { type: 'group', groupId: 'C_ON', userId: 'U_M' }, text = '小幫手 hi', id, ts = T0 } = {}) => {
+const msg = ({ source = { type: 'group', groupId: 'C_ON', userId: 'U_M' }, text = '小幫手 hi', id, ts = T0, quoteToken } = {}) => {
   const n = ++seq;
   return {
     type: 'message', timestamp: ts, source, webhookEventId: id ?? `EV${n}`, replyToken: `RT${n}`,
-    message: { id: `M${n}`, type: 'text', text },
+    message: { id: `M${n}`, type: 'text', text, ...(quoteToken ? { quoteToken } : {}) },
   };
 };
 const joinEv = (groupId = 'C_NEW') => ({
@@ -42,8 +42,8 @@ function setup(makeStore, { wrap = (x) => x, reply } = {}) {
   let t = T0;
   const calls = []; // every LINE reply/push
   const line = {
-    reply: async (token, messages) => { calls.push({ kind: 'reply', token }); return reply ? reply() : { status: 200, body: {} }; },
-    push: async (to, messages) => { calls.push({ kind: 'push', to }); return { status: 200, body: {} }; },
+    reply: async (token, messages) => { calls.push({ kind: 'reply', token, messages }); return reply ? reply() : { status: 200, body: {} }; },
+    push: async (to, messages) => { calls.push({ kind: 'push', to, messages }); return { status: 200, body: {} }; },
     memberCount: async () => ({ status: 200, body: { count: 3 } }),
     loading: async () => ({ status: 200 }),
   };
@@ -103,11 +103,44 @@ for (const [name, mk] of Object.entries(stores)) {
     assert.deepEqual(g.body.item.result, { via: 'reply', status: 200 });
   });
 
-  t('GET never exposes text, replyToken, source or context', async (mk) => {
+  t('GET never exposes text, replyToken, quoteToken, source or context', async (mk) => {
     const s = setup(mk);
-    const id = await queued(s);
+    const id = await queued(s, msg({ quoteToken: 'QT_SECRET' }));
     const { item } = (await s.get(id)).body;
-    for (const k of ['text', 'replyToken', 'source', 'context', 'group']) assert.ok(!(k in item), k);
+    for (const k of ['text', 'replyToken', 'quoteToken', 'source', 'context', 'group']) assert.ok(!(k in item), k);
+    assert.ok(!JSON.stringify(item).includes('QT_SECRET'));
+  });
+
+  t('reply quotes the original message on the reply token and on the allowPush fallback', async (mk) => {
+    const s = setup(mk);
+    const a = await queued(s, msg({ quoteToken: 'QT_A' }));
+    assert.equal((await s.reply(a)).status, 200);
+    assert.deepEqual(s.calls[0].messages, [{ type: 'text', text: 'a', quoteToken: 'QT_A' }]);
+
+    const b = await queued(s, msg({ quoteToken: 'QT_B' }));
+    s.advance(60 * SEC);
+    assert.equal((await s.reply(b, { allowPush: true })).status, 200);
+    assert.equal(s.calls[1].kind, 'push');
+    assert.deepEqual(s.calls[1].messages, [{ type: 'text', text: 'a', quoteToken: 'QT_B' }]);
+  });
+
+  t('push with id quotes that item; push without id does not', async (mk) => {
+    const s = setup(mk);
+    const a = await queued(s, msg({ quoteToken: 'QT_A' }));
+    assert.equal((await s.push(a)).status, 200);
+    assert.deepEqual(s.calls[0].messages, [{ type: 'text', text: 'p', quoteToken: 'QT_A' }]);
+    assert.equal((await s.push(null)).status, 200);
+    assert.deepEqual(s.calls[1].messages, [{ type: 'text', text: 'p' }]);
+  });
+
+  t('an item without quoteToken sends no quoteToken key on reply or push', async (mk) => {
+    const s = setup(mk);
+    const a = await queued(s);
+    assert.equal((await s.reply(a)).status, 200);
+    const b = await queued(s);
+    assert.equal((await s.push(b)).status, 200);
+    assert.deepEqual(s.calls.map((c) => c.messages), [[{ type: 'text', text: 'a' }], [{ type: 'text', text: 'p' }]]);
+    for (const c of s.calls) assert.ok(!('quoteToken' in c.messages[0]));
   });
 
   t('pushed via reply+allowPush after the reply window, and via item-bound push', async (mk) => {
@@ -345,4 +378,19 @@ test('itemView: unknown done via falls back to acked; legacy item has null deadl
   assert.equal(v.status, 'acked');
   assert.equal(v.deadline, null);
   assert.equal(v.completedAt, 5);
+});
+
+test('withQuote quotes only the first message, only for quotable types, never mutating', () => {
+  const input = [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }];
+  const frozen = structuredClone(input);
+  assert.deepEqual(withQuote(input, 'QT'), [{ type: 'text', text: 'a', quoteToken: 'QT' }, { type: 'text', text: 'b' }]);
+  assert.deepEqual(input, frozen);
+  for (const type of ['textV2', 'sticker']) assert.equal(withQuote([{ type }], 'QT')[0].quoteToken, 'QT', type);
+  for (const type of ['image', 'flex', 'template']) {
+    const m = [{ type }, { type: 'text', text: 'b' }];
+    assert.deepEqual(withQuote(m, 'QT'), m, type);
+  }
+  const own = [{ type: 'text', text: 'a', quoteToken: 'MINE' }];
+  assert.equal(withQuote(own, 'QT')[0].quoteToken, 'MINE');
+  for (const tok of [null, undefined, '']) assert.ok(!('quoteToken' in withQuote(input, tok)[0]), String(tok));
 });

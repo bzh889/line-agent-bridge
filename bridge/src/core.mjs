@@ -12,7 +12,9 @@
 //              Stored items also carry status 'queued' | 'leased' | 'done', leaseUntil, result
 //              (result.via: 'reply' | 'push' | 'none' | 'expired') and, once done, doneAt.
 //              group = GroupConfig snapshot or null; triggeredBy (messages only) =
-//              'keyword' | 'mention' | 'all' | 'owner'. Message items also carry messageId;
+//              'keyword' | 'mention' | 'all' | 'owner'. Message items also carry messageId and
+//              quoteToken (string | null, LINE's message.quoteToken; absent on legacy items). Answers
+//              to the item quote the original message with it (see withQuote);
 //              pulled message items gain context (ContextEntry[], oldest first, excludes the
 //              triggering message) and tasks (open Task[] for the same context key).
 //   ContextEntry { userId, text, timestamp, messageId }   buffered per key (groupId, or owner userId for 1:1)
@@ -118,7 +120,10 @@ export function classify(event, config, receivedAt, keyword = DEFAULT_KEYWORD) {
     lineTimestamp: event.timestamp,
     receivedAt,
   };
-  if (event.type === 'message') base.messageId = event.message?.id ?? null;
+  if (event.type === 'message') {
+    base.messageId = event.message?.id ?? null;
+    base.quoteToken = event.message?.quoteToken ?? null;
+  }
 
   if (event.type === 'join') {
     const groupId = base.source.groupId;
@@ -233,11 +238,20 @@ function safeJson(t) {
   try { return JSON.parse(t); } catch { return t; }
 }
 
+// Copy of messages whose first one quotes the original message. Only text, textV2 and sticker
+// accept quoteToken; anything else, or a caller-set token, is left as is.
+export function withQuote(messages, quoteToken) {
+  const first = messages[0];
+  if (typeof quoteToken !== 'string' || quoteToken === '') return messages;
+  if (!['text', 'textV2', 'sticker'].includes(first?.type) || first.quoteToken !== undefined) return messages;
+  return [{ ...first, quoteToken }, ...messages.slice(1)];
+}
+
 // ---- item lifecycle (pure) -----------------------------------------------
 
 const DONE_STATUS = { reply: 'replied', push: 'pushed', none: 'acked', expired: 'expired' };
 
-// Public view of a stored item. Never exposes text, replyToken, source or context.
+// Public view of a stored item. Allowlist: never exposes text, replyToken, quoteToken, source or context.
 export function itemView(it, t) {
   let status;
   if (it.status === 'done') status = DONE_STATUS[it.result?.via] ?? 'acked';
@@ -467,7 +481,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
       if ((groupId ?? userId) !== (item.source.groupId ?? item.source.userId)) {
         return json(400, { error: 'groupId/userId is not the destination of this item' });
       }
-      return await pushTo(groupId ?? userId, hasG, messages, id);
+      return await pushTo(groupId ?? userId, hasG, withQuote(messages, item.quoteToken), id);
     } finally {
       inflight.delete(id);
     }
@@ -517,6 +531,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
       if (!g?.enabled) return json(403, { error: 'group not enabled' });
     }
 
+    messages = withQuote(messages, item.quoteToken);
     const t = now();
     const month = monthKey(t);
     const to = item.source.groupId ?? item.source.userId;

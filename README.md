@@ -19,7 +19,7 @@ LINE  <--reply/push--  bridge  <--POST /agent/reply--  agent
 - **Group context.** Each pulled message carries the recent text messages from the same group, oldest first, including what the bot itself sent (`userId: "bot"`).
 - **Task tracking.** The agent creates and updates tasks for each group. Open tasks ride along with each pulled message.
 - **Proactive push.** The agent can push to an enabled group or to the owner. The bridge counts push cost by member count against a monthly limit and refuses a push that would exceed it.
-- **Reply first.** Answers use the free reply token while it is valid. The bridge falls back to a paid push only when the agent asks for it.
+- **Reply first.** Answers use the free reply token while it is valid. The bridge falls back to a paid push only when the agent asks for it. Each answer quotes the message it replies to, so simultaneous requests stay attributable.
 - **Item deadline.** A message item not answered within 120 seconds of arrival is marked expired. The bridge refuses a reply, ack, or push for an expired item. It only marks and refuses. It sends no LINE message on expiry. Join and leave items never expire. Pulled items carry `deadline` and `ageMs`.
 - **Queue safety.** The bridge verifies the LINE signature, drops redelivered events, and leases each item so an unanswered one is delivered again.
 

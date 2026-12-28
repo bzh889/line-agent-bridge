@@ -50,7 +50,7 @@ after(() => { lineServer.close(); bridgeServer.close(); });
 
 // ---- helpers -------------------------------------------------------------
 
-function textEvent({ source, text = 'hi', mentionSelf = false, mentionOther = false, ageMs = 0, id, replyToken }) {
+function textEvent({ source, text = 'hi', mentionSelf = false, mentionOther = false, ageMs = 0, id, replyToken, quoteToken = 'q' }) {
   const mentionees = [];
   if (mentionSelf) mentionees.push({ index: 0, length: 7, type: 'user', userId: 'U_BOT', isSelf: true });
   if (mentionOther) mentionees.push({ index: 0, length: 5, type: 'user', userId: 'U_BOB', isSelf: false });
@@ -58,7 +58,7 @@ function textEvent({ source, text = 'hi', mentionSelf = false, mentionOther = fa
     type: 'message', mode: 'active', timestamp: Date.now() - ageMs, source,
     webhookEventId: id ?? `EV${++seq}`, deliveryContext: { isRedelivery: false },
     replyToken: replyToken ?? `RT${seq}`,
-    message: { id: `M${seq}`, type: 'text', quoteToken: 'q', text, ...(mentionees.length ? { mention: { mentionees } } : {}) },
+    message: { id: `M${seq}`, type: 'text', quoteToken, text, ...(mentionees.length ? { mention: { mentionees } } : {}) },
   };
 }
 const group = (groupId, userId = 'U_MEMBER') => ({ type: 'group', groupId, userId });
@@ -195,7 +195,7 @@ test('reply inside the window calls LINE reply with the replyToken and counts it
   assert.equal(r.status, 200);
   assert.equal(r.body.result.via, 'reply');
   const call = lineCalls.slice(before).find((c) => c.path === '/v2/bot/message/reply');
-  assert.deepEqual(call.body, { replyToken: 'RT_FRESH', messages: [{ type: 'text', text: '明天晴' }] });
+  assert.deepEqual(call.body, { replyToken: 'RT_FRESH', messages: [{ type: 'text', text: '明天晴', quoteToken: 'q' }] });
   assert.equal(call.auth, 'Bearer PLACEHOLDER_ACCESS_TOKEN');
   assert.equal(r.body.quota.reply, 1);
   assert.equal(r.body.quota.pushPoints, 0);
