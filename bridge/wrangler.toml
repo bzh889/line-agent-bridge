@@ -14,6 +14,8 @@ new_sqlite_classes = ["BridgeQueue"]
 
 [vars]
 INITIAL_CONFIG = '{"ownerUserId":null,"groups":{}}'
+# Public origin used in hosted file URLs (POST /agent/images -> <origin>/img/<id>, POST /agent/media -> <origin>/media/<id>). LINE requires HTTPS.
+PUBLIC_BASE_URL = "https://jarvis-line-bridge.bzh889.workers.dev"
 # Comma-separated words that trigger the bot at the start of a group message.
 TRIGGER_KEYWORDS = "小幫手"
 

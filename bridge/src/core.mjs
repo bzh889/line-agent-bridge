@@ -9,8 +9,12 @@
 //              deadline = receivedAt + itemDeadlineMs for messages, null for join/leave; absent
 //              (legacy data) never expires. Past it, an unfinished item is completed with
 //              result { via: 'expired' } the first time anyone looks at it.
-//              Stored items also carry status 'queued' | 'leased' | 'done', leaseUntil, result
+//              Stored items also carry status 'queued' | 'leased' | 'interim' | 'done', leaseUntil, result
 //              (result.via: 'reply' | 'push' | 'none' | 'expired') and, once done, doneAt.
+//              'interim' = a "working on it" reply went out and the real answer is still owed:
+//              the item carries interim { via, at }, its deadline is null (it was answered in
+//              time), it is never leased again, and a push with its id, a reply with allowPush,
+//              or an ack completes it.
 //              group = GroupConfig snapshot or null; triggeredBy (messages only) =
 //              'keyword' | 'mention' | 'all' | 'owner'. Message items also carry messageId and
 //              quoteToken (string | null, LINE's message.quoteToken; absent on legacy items). Answers
@@ -21,13 +25,16 @@
 //              The bot's own sent messages are entries too: userId = BOT_USER_ID, timestamp = send time,
 //              messageId = LINE's sent-message id, or null when LINE did not return one (null ids are
 //              never deduped).
+//   Image    { contentType (a key of MEDIA_SNIFF), bytes: Uint8Array, expiresAt }   keyed by a random 32-hex id;
+//              holds any hosted media file, video and audio included
 //   Task     { id, groupId, title, status, note, createdAt, updatedAt }
 //              groupId = context key; status keys of TASK_STATUS
 //
 // Routes
 //   POST /webhook          LINE -> bridge (X-Line-Signature)
 //   GET  /agent/pull        the agent long-poll, leases queued items (Bearer AGENT_SHARED_SECRET)
-//   POST /agent/reply       the agent answer -> LINE reply (push fallback only when asked)
+//   POST /agent/reply       the agent answer -> LINE reply (push fallback only when asked);
+//                           interim: true sends it without completing the item
 //   POST /agent/push        proactive push {groupId|userId, messages, id?}; same monthly quota as reply fallback;
 //                           id = item to answer by push (refused once the item is done or expired)
 //   GET  /agent/items/:id   lifecycle of one item (see itemView)
@@ -38,6 +45,12 @@
 //   PUT  /agent/tasks/:id   update {status?, note?, title?}
 //   GET  /agent/tasks       open tasks, optional ?groupId=
 //   GET  /agent/quota       reply/push counters for the month
+//   POST /agent/images      host an image for LINE image messages: {contentType, dataBase64} -> {id, url, expiresAt};
+//                           image/jpeg or image/png only, at most imageMaxBytes decoded (413 beyond)
+//   GET  /img/:id           public, no auth: the image bytes; 404 once imageTtlMs has passed
+//   POST /agent/media       host a file for LINE image, video, and audio messages: same body and answer as
+//                           /agent/images, with url under /media/; any MEDIA_SNIFF type, at most mediaMaxBytes
+//   GET  /media/:id         public, no auth: same as /img/:id. Both paths serve any hosted id and honor Range.
 
 const enc = new TextEncoder();
 
@@ -57,7 +70,52 @@ export const DEFAULTS = {
   contextAttach: 50, // newest of those attached to each pulled item
   // A message item still unanswered this long after arrival is expired: late answers are refused.
   itemDeadlineMs: 120_000,
+  imageMaxBytes: 5 * 1024 * 1024,
+  imageTtlMs: 7 * 24 * 60 * 60 * 1000, // every hosted file, whichever route took it
+  mediaMaxBytes: 20 * 1024 * 1024,
 };
+
+// Accepted upload types -> whether the bytes start like such a file.
+const startsWith = (...head) => (b) => head.every((x, i) => b[i] === x);
+const isMp4 = (b) => startsWith(0x66, 0x74, 0x79, 0x70)(b.subarray(4, 8)); // the 'ftyp' box; m4a is an MP4 container
+const MEDIA_SNIFF = {
+  'image/jpeg': startsWith(0xff, 0xd8, 0xff),
+  'image/png': startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a),
+  'video/mp4': isMp4,
+  'audio/mp4': isMp4,
+  'audio/x-m4a': isMp4,
+  // An ID3 tag, or the 11 set bits that open an MPEG audio frame.
+  'audio/mpeg': (b) => startsWith(0x49, 0x44, 0x33)(b) || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0),
+};
+// Upload route -> what it accepts and where it serves the file.
+const HOSTING = {
+  '/agent/images': { noun: 'image', types: ['image/jpeg', 'image/png'], maxBytes: 'imageMaxBytes', servePath: '/img/' },
+  '/agent/media': { noun: 'media', types: Object.keys(MEDIA_SNIFF), maxBytes: 'mediaMaxBytes', servePath: '/media/' },
+};
+const SERVE_PATHS = Object.values(HOSTING).map((h) => h.servePath);
+const IMAGE_ID = /^[0-9a-f]{32}$/;
+
+// One "bytes=a-b", "bytes=a-", or "bytes=-n" range as [start, end] inclusive. null = serve the whole file
+// (no header, or one this does not parse, as RFC 9110 allows); 'unsatisfiable' = nothing of it is in the file.
+function byteRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header ?? '');
+  if (!m || (m[1] === '' && m[2] === '')) return null;
+  if (m[1] === '') {
+    const n = Number(m[2]);
+    return n === 0 ? 'unsatisfiable' : [Math.max(0, size - n), size - 1];
+  }
+  const start = Number(m[1]);
+  const end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  if (start >= size) return 'unsatisfiable';
+  return end < start ? null : [start, end];
+}
+
+function fromBase64(text) {
+  const bin = atob(text);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
 
 // status -> closed
 export const TASK_STATUS = { open: false, in_progress: false, waiting: false, done: true, cancelled: true };
@@ -255,6 +313,7 @@ const DONE_STATUS = { reply: 'replied', push: 'pushed', none: 'acked', expired: 
 export function itemView(it, t) {
   let status;
   if (it.status === 'done') status = DONE_STATUS[it.result?.via] ?? 'acked';
+  else if (it.status === 'interim') status = 'replied_interim';
   else if (it.status === 'leased' && it.leaseUntil > t) status = 'leased';
   else status = 'queued';
   return {
@@ -507,23 +566,25 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
   }
 
   async function reply(req) {
-    const { id, messages, allowPush = false } = await readJson(req);
+    const { id, messages, allowPush = false, interim = false } = await readJson(req);
     if (!Array.isArray(messages) || messages.length === 0 || messages.length > 5) {
       return json(400, { error: 'messages must be 1..5 LINE message objects' });
     }
+    if (typeof interim !== 'boolean') return json(400, { error: 'interim must be a boolean' });
     if (inflight.has(id)) return json(409, { error: 'reply already in flight' });
     inflight.add(id);
     try {
-      return await replyOnce(id, messages, allowPush === true);
+      return await replyOnce(id, messages, allowPush === true, interim);
     } finally {
       inflight.delete(id);
     }
   }
 
-  async function replyOnce(id, messages, allowPush) {
+  async function replyOnce(id, messages, allowPush, interim) {
     const item = await loadItem(id, { holding: true });
     if (!item) return json(404, { error: 'unknown item' });
     if (item.status === 'done') return doneConflict(item, 'already answered');
+    if (interim && item.status === 'interim') return json(409, { error: 'interim reply already sent' });
     if (item.kind !== 'message') return json(403, { error: `cannot answer a ${item.kind} event` });
     if (item.source.groupId) {
       // Re-check now: the group may have been disabled after the item was queued.
@@ -538,7 +599,9 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     let result;
     let sentBody = null;
 
-    if (item.replyToken && t - item.lineTimestamp < o.replyWindowMs) {
+    if (item.status === 'interim') {
+      result = { via: 'reply-used' }; // the interim reply spent the reply token
+    } else if (item.replyToken && t - item.lineTimestamp < o.replyWindowMs) {
       const r = await line.reply(item.replyToken, messages);
       if (r.status === 200) {
         await store.addQuota(month, 'reply', 1);
@@ -560,7 +623,12 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
 
     const delivered = result.via === 'reply' || result.via === 'push';
     if (delivered) {
-      await store.complete(id, result, now());
+      if (interim) {
+        await store.markInterim(id, { via: result.via, at: now() });
+        result = { ...result, interim: true };
+      } else {
+        await store.complete(id, result, now());
+      }
       await recordSent(to, messages, sentBody);
     }
     return json(delivered ? 200 : 502, { result, quota: await store.getQuota(month) });
@@ -619,6 +687,48 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     return json(200, { groupId, group: g });
   }
 
+  async function uploadMedia(req, url, { noun, types, maxBytes, servePath }) {
+    const max = o[maxBytes];
+    const maxBase64 = Math.ceil(max / 3) * 4;
+    const tooLarge = () => json(413, { error: `${noun} must be at most ${max} bytes` });
+    // Refuse an oversized body before buffering it; the JSON wrapper is small.
+    if (Number(req.headers.get('Content-Length')) > maxBase64 + 1024) return tooLarge();
+    const { contentType, dataBase64 } = (await readJson(req)) ?? {};
+    if (!types.includes(contentType)) return json(415, { error: `contentType must be one of ${types.join(', ')}` });
+    if (typeof dataBase64 !== 'string' || dataBase64 === '') return json(400, { error: 'dataBase64 must be a non-empty base64 string' });
+    if (dataBase64.length > maxBase64) return tooLarge();
+    let bytes;
+    try { bytes = fromBase64(dataBase64); } catch { return json(400, { error: 'dataBase64 is not valid base64' }); }
+    if (bytes.length > max) return tooLarge();
+    // The URL is public: only serve bytes that really are the declared type.
+    if (!MEDIA_SNIFF[contentType](bytes)) return json(400, { error: `data is not a ${contentType} file` });
+    const t = now();
+    await store.purgeImages(t);
+    const id = crypto.randomUUID().replaceAll('-', '');
+    const expiresAt = t + o.imageTtlMs;
+    await store.putImage(id, { contentType, bytes, expiresAt });
+    const base = (env.PUBLIC_BASE_URL || url.origin).replace(/\/+$/, '');
+    return json(201, { id, url: `${base}${servePath}${id}`, expiresAt });
+  }
+
+  async function serveMedia(id, req) {
+    const img = IMAGE_ID.test(id) ? await store.getImage(id) : null;
+    if (!img || now() >= img.expiresAt) return json(404, { error: 'not found' });
+    const size = img.bytes.length;
+    const headers = {
+      'Content-Type': img.contentType,
+      'Accept-Ranges': 'bytes', // video players seek with Range
+      'Cache-Control': 'public, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    };
+    const range = byteRange(req.headers.get('Range'), size);
+    if (range === 'unsatisfiable') return new Response(null, { status: 416, headers: { ...headers, 'Content-Range': `bytes */${size}` } });
+    const [start, end] = range ?? [0, size - 1];
+    if (range) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    headers['Content-Length'] = String(end - start + 1);
+    return new Response(req.method === 'HEAD' ? null : img.bytes.subarray(start, end + 1), { status: range ? 206 : 200, headers });
+  }
+
   return {
     async fetch(req) {
       const missing = unusableSecrets(env);
@@ -636,6 +746,8 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     const url = new URL(req.url);
     const p = url.pathname;
     if (req.method === 'POST' && p === '/webhook') return webhook(req);
+    const servePath = SERVE_PATHS.find((sp) => p.startsWith(sp));
+    if ((req.method === 'GET' || req.method === 'HEAD') && servePath) return serveMedia(p.slice(servePath.length), req);
     if (!p.startsWith('/agent/')) return json(404, { error: 'not found' });
     if (!agentAuthed(req)) return json(401, { error: 'unauthorized' });
     if (req.method === 'GET' && p === '/agent/pull') return pull(url);
@@ -648,6 +760,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     if (req.method === 'GET' && p.startsWith('/agent/items/')) return getItem(decodeURIComponent(p.slice('/agent/items/'.length)));
     if (req.method === 'GET' && p === '/agent/groups') return json(200, (await store.getConfig()).groups);
     if (req.method === 'PUT' && p.startsWith('/agent/groups/')) return putGroup(req, decodeURIComponent(p.slice('/agent/groups/'.length)));
+    if (req.method === 'POST' && Object.hasOwn(HOSTING, p)) return uploadMedia(req, url, HOSTING[p]);
     if (req.method === 'GET' && p === '/agent/quota') return json(200, await store.getQuota(monthKey(now())));
     return json(404, { error: 'not found' });
   }

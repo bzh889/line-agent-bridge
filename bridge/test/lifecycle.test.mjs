@@ -2,6 +2,9 @@
 // Every scenario runs against the memory store and the Durable Object store (fake storage).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { lineSignature, createBridge, itemView, withQuote } from '../src/core.mjs';
 import { memoryStore } from '../src/store-memory.mjs';
 import { durableStore } from '../src/store-durable.mjs';
@@ -371,7 +374,137 @@ for (const [name, mk] of Object.entries(stores)) {
     const q = await s.call('GET', '/agent/quota');
     assert.equal(q.body.reply, 1);
   });
+
+  t('interim reply keeps the item open; the result push quotes it and closes it', async (mk) => {
+    const s = setup(mk);
+    const id = await queued(s, msg({ quoteToken: 'QT_I' }));
+    await s.pull();
+    const r = await s.reply(id, { interim: true });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.result, { via: 'reply', status: 200, interim: true });
+    assert.deepEqual(s.calls[0].messages, [{ type: 'text', text: 'a', quoteToken: 'QT_I' }]);
+    let g = (await s.get(id)).body.item;
+    assert.equal([g.status, g.via, g.completedAt, g.result].join(), ['replied_interim', null, null, null].join());
+
+    s.advance(10 * 60 * SEC); // slow work, far past the lease and the 120 s deadline
+    assert.deepEqual(await s.pull(), [], 'an interim item is not delivered again');
+    assert.equal((await s.get(id)).body.item.status, 'replied_interim');
+    const p = await s.push(id);
+    assert.equal(p.status, 200);
+    assert.deepEqual(s.calls[1], { kind: 'push', to: 'C_ON', messages: [{ type: 'text', text: 'p', quoteToken: 'QT_I' }] });
+    g = (await s.get(id)).body.item;
+    assert.equal([g.status, g.via, g.completedAt].join(), ['pushed', 'push', T0 + 10 * 60 * SEC].join());
+    const again = await s.push(id);
+    assert.equal(again.status, 409);
+    assert.equal(again.body.error, 'already answered');
+    assert.equal(s.calls.length, 2);
+  });
+
+  t('interim reply is refused for a done or expired item, and only one is sent', async (mk) => {
+    const s = setup(mk);
+    const done = await queued(s);
+    assert.equal((await s.reply(done)).status, 200);
+    const d = await s.reply(done, { interim: true });
+    assert.equal([d.status, d.body.error].join(), '409,already answered');
+
+    const late = await queued(s);
+    s.advance(121 * SEC);
+    const e = await s.reply(late, { interim: true });
+    assert.equal([e.status, e.body.error].join(), '409,item expired');
+
+    const id = await queued(s, msg({ ts: s.now() }));
+    assert.equal((await s.reply(id, { interim: true })).status, 200);
+    const twice = await s.reply(id, { interim: true });
+    assert.equal([twice.status, twice.body.error].join(), '409,interim reply already sent');
+    assert.equal(s.calls.length, 2);
+    assert.equal((await s.reply(id, { interim: 'yes' })).status, 400);
+  });
+
+  t('after an interim reply the used reply token is not sent again; allowPush or ack closes the item', async (mk) => {
+    const s = setup(mk);
+    const a = await queued(s, msg({ quoteToken: 'QT_A' }));
+    assert.equal((await s.reply(a, { interim: true })).status, 200);
+    const plain = await s.reply(a);
+    assert.equal(plain.status, 502);
+    assert.equal(plain.body.result.via, 'reply-used');
+    assert.equal((await s.get(a)).body.item.status, 'replied_interim');
+    const viaPush = await s.reply(a, { allowPush: true });
+    assert.equal(viaPush.status, 200);
+    assert.deepEqual(s.calls.map((c) => c.kind), ['reply', 'push']);
+    assert.equal(s.calls[1].messages[0].quoteToken, 'QT_A');
+    assert.equal((await s.get(a)).body.item.status, 'pushed');
+
+    const b = await queued(s);
+    assert.equal((await s.reply(b, { interim: true })).status, 200);
+    assert.equal((await s.ack(b)).status, 200);
+    assert.equal((await s.get(b)).body.item.status, 'acked');
+    assert.equal((await s.push(b)).status, 409);
+  });
+
+  t('an interim reply that LINE rejects leaves the item as it was', async (mk) => {
+    const s = setup(mk, { reply: () => ({ status: 400, body: { message: 'bad' } }) });
+    const id = await queued(s);
+    await s.pull();
+    assert.equal((await s.reply(id, { interim: true })).status, 502);
+    assert.equal((await s.get(id)).body.item.status, 'leased');
+    s.advance(121 * SEC);
+    assert.equal((await s.get(id)).body.item.status, 'expired');
+  });
+
+  t('an ack that lands while the interim reply is sending keeps the item closed', async (mk) => {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const s = setup(mk, { reply: () => gate.then(() => ({ status: 200, body: {} })) });
+    const id = await queued(s);
+    const sending = s.reply(id, { interim: true });
+    while (!s.calls.length) await new Promise((r) => setImmediate(r));
+    assert.equal((await s.ack(id)).status, 200);
+    release();
+    assert.equal((await sending).status, 200);
+    assert.equal((await s.get(id)).body.item.status, 'acked');
+    assert.equal((await s.push(id)).status, 409);
+    assert.equal(s.calls.length, 1);
+  });
+
+  t('interim reply frees the busy lock and is recorded in context', async (mk) => {
+    const s = setup(mk);
+    const id = await queued(s);
+    assert.equal((await s.deliver(msg()))[0].busy, true);
+    assert.equal((await s.reply(id, { interim: true })).status, 200);
+    const next = msg();
+    assert.equal((await s.deliver(next))[0].queued, true);
+    const [it] = await s.pull();
+    assert.equal(it.id, next.webhookEventId);
+    assert.ok(it.context.some((c) => c.userId === 'bot' && c.text === 'a'));
+  });
 }
+
+// reply.mjs against a stub bridge: returns what the CLI posted.
+async function runReplyCli(args) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => { seen.push({ path: req.url, body: JSON.parse(body) }); res.end('{}'); });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../agent/reply.mjs', import.meta.url)), ...args], {
+    env: { ...process.env, BRIDGE_URL: `http://127.0.0.1:${server.address().port}`, AGENT_SHARED_SECRET: env.AGENT_SHARED_SECRET },
+    stdio: 'ignore',
+  });
+  const code = await new Promise((r) => child.on('exit', r));
+  await new Promise((r) => server.close(r));
+  return { code, seen };
+}
+
+test('reply.mjs --interim posts interim:true and keeps it out of the text', async () => {
+  const text = { type: 'text', text: '收到，處理中' };
+  let r = await runReplyCli(['I1', '收到，處理中', '--interim']);
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.seen, [{ path: '/agent/reply', body: { id: 'I1', allowPush: false, interim: true, messages: [text] } }]);
+  r = await runReplyCli(['I1', '收到，處理中']);
+  assert.deepEqual(r.seen, [{ path: '/agent/reply', body: { id: 'I1', allowPush: false, interim: false, messages: [text] } }]);
+});
 
 test('itemView: unknown done via falls back to acked; legacy item has null deadline', () => {
   const v = itemView({ id: 'X', kind: 'message', status: 'done', receivedAt: 1, result: { via: 'weird' }, doneAt: 5 }, 10);

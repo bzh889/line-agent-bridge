@@ -2,6 +2,10 @@
 // under Node tests with a fake. Same interface as store-memory.mjs.
 import { newGroupConfig } from './core.mjs';
 
+// A SQLite-backed Durable Object caps one value at 2 MB, so image bytes are stored in chunks.
+const IMAGE_CHUNK = 1024 * 1024;
+const chunkKey = (id, i) => `img:${id}:${String(i).padStart(4, '0')}`;
+
 // initialConfig() is read only while no config is stored, so a bad INITIAL_CONFIG cannot break a configured bridge.
 export function durableStore(s, { initialConfig = () => ({ ownerUserId: null, groups: {} }) } = {}) {
   let waiters = [];
@@ -66,6 +70,12 @@ export function durableStore(s, { initialConfig = () => ({ ownerUserId: null, gr
       }
       return false;
     },
+    async markInterim(id, interim) {
+      const key = await s.get(`id:${id}`);
+      // An ack can finish the item while the interim send is still running; done stays done.
+      if (key === `done:${id}`) return;
+      await s.put(key, { ...(await s.get(key)), status: 'interim', interim, deadline: null });
+    },
     async complete(id, result, at) {
       const key = await s.get(`id:${id}`);
       const it = await s.get(key);
@@ -106,6 +116,26 @@ export function durableStore(s, { initialConfig = () => ({ ownerUserId: null, gr
     async listTasks(groupId) {
       const all = [...(await s.list({ prefix: 'task:' })).values()].filter((t) => groupId === undefined || t.groupId === groupId);
       return all.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+    },
+    async putImage(id, { contentType, bytes, expiresAt }) {
+      const chunks = Math.ceil(bytes.length / IMAGE_CHUNK);
+      for (let i = 0; i < chunks; i++) await s.put(chunkKey(id, i), bytes.slice(i * IMAGE_CHUNK, (i + 1) * IMAGE_CHUNK));
+      // Written last: getImage never sees an image with chunks missing.
+      await s.put(`imgmeta:${id}`, { contentType, size: bytes.length, chunks, expiresAt });
+    },
+    async getImage(id) {
+      const meta = await s.get(`imgmeta:${id}`);
+      if (!meta) return null;
+      const bytes = new Uint8Array(meta.size);
+      for (let i = 0; i < meta.chunks; i++) bytes.set(await s.get(chunkKey(id, i)), i * IMAGE_CHUNK);
+      return { contentType: meta.contentType, bytes, expiresAt: meta.expiresAt };
+    },
+    async purgeImages(t) {
+      for (const [key, meta] of await s.list({ prefix: 'imgmeta:' })) {
+        if (meta.expiresAt > t) continue;
+        const id = key.slice('imgmeta:'.length);
+        await s.delete([key, ...Array.from({ length: meta.chunks }, (_, i) => chunkKey(id, i))]);
+      }
     },
     async getQuota(month) {
       return { month, reply: 0, pushPoints: 0, ...(await s.get(`quota:${month}`)) };

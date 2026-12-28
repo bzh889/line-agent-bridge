@@ -4,6 +4,10 @@ export function fakeStorage() {
   return {
     async get(k) { return m.has(k) ? structuredClone(m.get(k)) : undefined; },
     async put(a, v) {
+      // A SQLite-backed Durable Object refuses a value over 2 MB.
+      for (const x of typeof a === 'string' ? [v] : Object.values(a)) {
+        if (ArrayBuffer.isView(x) && x.byteLength > 2 * 1024 * 1024) throw new Error('value too large: 2 MB limit');
+      }
       if (typeof a === 'string') m.set(a, structuredClone(v));
       else for (const [k, x] of Object.entries(a)) m.set(k, structuredClone(x));
     },

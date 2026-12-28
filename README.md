@@ -20,6 +20,7 @@ LINE  <--reply/push--  bridge  <--POST /agent/reply--  agent
 - **Task tracking.** The agent creates and updates tasks for each group. Open tasks ride along with each pulled message.
 - **Proactive push.** The agent can push to an enabled group or to the owner. The bridge counts push cost by member count against a monthly limit and refuses a push that would exceed it.
 - **Reply first.** Answers use the free reply token while it is valid. The bridge falls back to a paid push only when the agent asks for it. Each answer quotes the message it replies to, so simultaneous requests stay attributable.
+- **Interim reply.** For slow work the agent sends a "working on it" reply with `interim: true`. The reply goes out, and the item stays open with status `replied_interim`. The result then follows as a push with the item `id`, which quotes the original message and completes the item. An interim item is not delivered again, does not hold the busy lock, and no longer expires. An ack also completes it.
 - **Item deadline.** A message item not answered within 120 seconds of arrival is marked expired. The bridge refuses a reply, ack, or push for an expired item. It only marks and refuses. It sends no LINE message on expiry. Join and leave items never expire. Pulled items carry `deadline` and `ageMs`.
 - **Queue safety.** The bridge verifies the LINE signature, drops redelivered events, and leases each item so an unanswered one is delivered again.
 
@@ -90,6 +91,7 @@ Bridge:
 | `AGENT_SHARED_SECRET` | secret | yes | Bearer token for every `/agent/*` route |
 | `OWNER_USER_ID` | secret or var | no | LINE user ID of the owner. Overrides `ownerUserId` in the stored config. |
 | `TRIGGER_KEYWORDS` | var | no | Comma-separated trigger keywords. Default `小幫手`. |
+| `PUBLIC_BASE_URL` | var | no | Origin used in hosted image URLs, for example `https://jarvis-line-bridge.bzh889.workers.dev`. Default is the origin of the upload request. LINE fetches images over HTTPS only. |
 | `INITIAL_CONFIG` | var | no | JSON config used until the first change is stored. See `bridge/config.example.json`. |
 | `MOCK_MODE` | var | no | `1` accepts placeholder secrets. For local tests only. |
 
@@ -110,21 +112,54 @@ The Node server also reads `PORT` (default `8787`) and `LINE_API_BASE`.
 
 ## Routes
 
-`POST /webhook` takes LINE events and checks `X-Line-Signature`. Every other route needs `Authorization: Bearer <AGENT_SHARED_SECRET>`.
+`POST /webhook` takes LINE events and checks `X-Line-Signature`. `GET /img/:id` and `GET /media/:id` are public. Every other route needs `Authorization: Bearer <AGENT_SHARED_SECRET>`.
 
 | Route | Purpose |
 |---|---|
 | `GET /agent/pull?wait=<ms>&max=<n>` | Long-poll and lease queued items. Each item has `deadline`, `replyDeadline`, and `ageMs` |
-| `POST /agent/reply` | Answer an item: `{id, messages, allowPush?}` |
+| `POST /agent/reply` | Answer an item: `{id, messages, allowPush?, interim?}`. `interim: true` sends the reply and keeps the item open for a later push with `id` |
 | `POST /agent/ack` | Finish an item without answering: `{id, note?}` |
 | `POST /agent/push` | Push: `{groupId or userId, messages, id?}`. With `id`, the push answers that item and is refused once the item is done or expired |
-| `GET /agent/items/:id` | Lifecycle of one item: `status` is `queued`, `leased`, `replied`, `pushed`, `acked`, or `expired` |
+| `GET /agent/items/:id` | Lifecycle of one item: `status` is `queued`, `leased`, `replied_interim`, `replied`, `pushed`, `acked`, or `expired` |
 | `GET /agent/groups` | List group configs |
 | `PUT /agent/groups/:id` | Update a group: `{enabled?, trigger?, features?, note?}` |
 | `POST /agent/tasks` | Create a task: `{groupId, title, status?, note?}` |
 | `PUT /agent/tasks/:id` | Update a task: `{status?, note?, title?}` |
 | `GET /agent/tasks?groupId=<id>` | List open tasks |
 | `GET /agent/quota` | Reply and push counters for the month |
+| `POST /agent/images` | Host an image: `{contentType, dataBase64}` returns 201 `{id, url, expiresAt}`. Accepts `image/jpeg` and `image/png` (415 otherwise) up to 5 MB decoded (413 beyond). The bytes must match the declared type (400 otherwise) |
+| `GET /img/:id` | Public. Returns the image bytes with their content type. 404 once the image is 7 days old |
+| `POST /agent/media` | Host an image, video, or audio file. Same body and answer as `/agent/images`, with the URL under `/media/`. Accepts `image/jpeg`, `image/png`, `video/mp4`, `audio/mp4`, `audio/mpeg`, and `audio/x-m4a` up to 20 MB decoded |
+| `GET /media/:id` | Public. Same as `/img/:id`. Both paths serve any hosted file and answer `Range` requests with 206 |
+
+## Sending an image
+
+A LINE image message needs public HTTPS URLs, so the bridge hosts the file.
+
+```sh
+node bridge/agent/reply.mjs --push-image-to <groupId|userId> <file> [--preview <file>] [--item <itemId>]
+```
+
+The command uploads the JPEG or PNG file and pushes it as an image message. The push costs quota like any other push. With `--item`, the push answers that item under the usual rules. An image message carries no quote, because LINE accepts a quote token only on text and sticker messages.
+
+LINE limits the preview image to 1 MB. For a larger file, pass `--preview` with a smaller JPEG or PNG. Without it, the command refuses the file and sends nothing.
+
+The bridge keeps a hosted file for 7 days. It deletes expired files when the next file is uploaded.
+
+## Sending a video or audio file
+
+```sh
+node bridge/agent/reply.mjs --push-video-to <groupId|userId> <mp4 file> [--preview <jpg file>] [--item <itemId>]
+node bridge/agent/reply.mjs --push-audio-to <groupId|userId> <m4a file> --duration <ms> [--item <itemId>]
+```
+
+Each command uploads the file through `POST /agent/media` and pushes one message. The file limit is 20 MB. `--item` works as it does for an image.
+
+A LINE video message needs a preview image. Pass `--preview` with a JPEG or PNG of at most 1 MB. Without it, the command uploads a built-in placeholder picture.
+
+A LINE audio message needs its length. `--duration` is that length in milliseconds, a positive whole number. LINE shows the number as given and does not measure the file. The audio file is M4A or MP3.
+
+LINE has no message type for other files, such as PDF or ZIP. To share one, push a text or Flex message that carries a download link.
 
 ## Local run and tests
 

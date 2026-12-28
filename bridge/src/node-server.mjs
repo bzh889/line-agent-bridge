@@ -44,6 +44,7 @@ if (process.argv[1] && import.meta.url === (await import('node:url')).pathToFile
     MOCK_MODE: process.env.MOCK_MODE,
     OWNER_USER_ID: process.env.OWNER_USER_ID,
     TRIGGER_KEYWORDS: process.env.TRIGGER_KEYWORDS,
+    PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
   };
   const server = await startNodeBridge({ port: Number(process.env.PORT ?? 8787), env, config, lineBase: process.env.LINE_API_BASE });
   console.log(`bridge listening on ${server.address().port}`);

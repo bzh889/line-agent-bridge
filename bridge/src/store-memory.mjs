@@ -4,10 +4,11 @@ import { newGroupConfig } from './core.mjs';
 
 export function memoryStore(initialConfig) {
   const config = structuredClone(initialConfig);
-  const items = new Map(); // id -> { ...item, status, leaseUntil, result }
+  const items = new Map(); // id -> { ...item, status, leaseUntil, result, interim? }
   const quota = new Map(); // month -> { reply, pushPoints }
   const contexts = new Map(); // key -> ContextEntry[] in arrival order
   const tasks = new Map(); // id -> Task, insertion = creation order
+  const images = new Map(); // id -> Image
   let waiters = [];
 
   const wake = () => { const w = waiters; waiters = []; w.forEach((f) => f()); };
@@ -59,6 +60,11 @@ export function memoryStore(initialConfig) {
       }
       return false;
     },
+    async markInterim(id, interim) {
+      const it = items.get(id);
+      // An ack can finish the item while the interim send is still running; done stays done.
+      if (it.status !== 'done') Object.assign(it, { status: 'interim', interim, deadline: null });
+    },
     async complete(id, result, at) {
       const it = items.get(id);
       it.status = 'done';
@@ -82,6 +88,11 @@ export function memoryStore(initialConfig) {
     async getTask(id) { const t = tasks.get(id); return t ? structuredClone(t) : null; },
     async listTasks(groupId) {
       return structuredClone([...tasks.values()].filter((t) => groupId === undefined || t.groupId === groupId));
+    },
+    async putImage(id, image) { images.set(id, { ...image, bytes: image.bytes.slice() }); },
+    async getImage(id) { const im = images.get(id); return im ? { ...im, bytes: im.bytes.slice() } : null; },
+    async purgeImages(t) {
+      for (const [id, im] of images) if (im.expiresAt <= t) images.delete(id);
     },
     async getQuota(month) { return { month, reply: 0, pushPoints: 0, ...quota.get(month) }; },
     async addQuota(month, kind, n) {
