@@ -1,5 +1,5 @@
 // LINE bridge core. Web-standard Request/Response + WebCrypto only,
-// so the same handler runs on Cloudflare Workers, Deno Deploy, and Node 18+.
+// so the same handler runs on Cloudflare Workers, Deno Deploy, and Node 22+.
 //
 // Data shapes
 //   Config   { ownerUserId, groups: { [groupId]: GroupConfig } }

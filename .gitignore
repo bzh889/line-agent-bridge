@@ -3,5 +3,9 @@ media-generation-*
 node_modules/
 .wrangler/
 .dev.vars
+.env
+.env.*
+!.env.example
+pickup.log.jsonl
 
 bridge/test/results/

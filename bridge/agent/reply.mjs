@@ -16,6 +16,8 @@
 //   Uploads the M4A or MP3 (at most 20 MB) and pushes it as an audio message. LINE shows --duration as the length.
 const BRIDGE_URL = process.env.BRIDGE_URL ?? 'http://127.0.0.1:8787';
 const SECRET = process.env.AGENT_SHARED_SECRET ?? 'PLACEHOLDER_AGENT_SECRET';
+if (!process.env.BRIDGE_URL) console.error(`reply: BRIDGE_URL is not set, using ${BRIDGE_URL}. Set it to your Worker URL.`);
+if (!process.env.AGENT_SHARED_SECRET) console.error('reply: AGENT_SHARED_SECRET is not set, using a placeholder that only a MOCK_MODE=1 bridge accepts.');
 const [id, ...rest] = process.argv.slice(2);
 if (!id) {
   console.error('usage: reply.mjs <itemId> "<text>" [--push] [--interim] | <itemId> --ack "<note>" | --push-to <groupId|userId> "<text>" [--item <itemId>] | --push-image-to <groupId|userId> <file> [--preview <file>] [--item <itemId>] | --push-video-to <groupId|userId> <mp4 file> [--preview <jpg file>] [--item <itemId>] | --push-audio-to <groupId|userId> <m4a file> --duration <ms> [--item <itemId>]');
