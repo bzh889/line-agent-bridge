@@ -12,7 +12,7 @@
 //   BRIDGE_URL           root URL of the bridge, for example https://line-agent-bridge.<subdomain>.workers.dev
 //   AGENT_SHARED_SECRET  same value as the bridge secret of that name
 //
-// Copy this file to start your own agent: replace answer() with a call to your model.
+// Copy this file to start your own agent: replace answer() with a call to any model or program.
 const BRIDGE_URL = (process.env.BRIDGE_URL ?? '').trim().replace(/\/+$/, '');
 const SECRET = (process.env.AGENT_SHARED_SECRET ?? '').trim();
 const WAIT_MS = 25_000;
@@ -70,7 +70,7 @@ async function call(method, path, body) {
 
 const describe = (r) => `HTTP ${r.status || 'none'} ${JSON.stringify(r.body)}\n    -> ${hint(r.status, r.body)}`;
 
-// The whole "AI" of this agent. Replace it with your own model call.
+// The whole "AI" of this agent. Replace it with a call to any model or program.
 function answer(item) {
   return `echo: ${item.text}`.slice(0, LINE_TEXT_MAX);
 }

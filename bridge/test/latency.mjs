@@ -50,7 +50,7 @@ const report = [
   `sent: ${N}  woke: ${woke.length}`,
   `webhook-send -> wake-cmd-start ms: min ${lat[0]}  p50 ${pct(50)}  p95 ${pct(95)}  max ${lat.at(-1)}`,
   `raw: ${lat.join(' ')}`,
-  'Not included: internet RTT to the real bridge (add ~2x VM<->edge RTT) and agent think time.',
+  'Not included: internet RTT to the real bridge (add ~2x agent<->edge RTT) and agent think time.',
 ].join('\n');
 await writeFile(`${results}latency.txt`, report + '\n');
 console.log(report);

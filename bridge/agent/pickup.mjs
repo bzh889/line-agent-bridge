@@ -1,15 +1,16 @@
 #!/usr/bin/env node
-// Agent-side pickup. Outbound HTTPS only; the VM needs no inbound port.
+// Agent-side pickup. Outbound HTTPS only; the agent's machine needs no inbound port.
 //
-//   node pickup.mjs            daemon: long-poll forever, wake the agent per item
+//   node pickup.mjs            daemon: long-poll forever, run AGENT_WAKE_CMD per item
 //   node pickup.mjs --once     cron/hook mode: one long-poll (<= wait), then exit
 //
 // Env
 //   BRIDGE_URL          e.g. https://<your-bridge-host>
-//   AGENT_SHARED_SECRET  same value as the bridge secret (from the agent Secure Vault)
+//   AGENT_SHARED_SECRET  same value as the bridge secret of that name
 //   AGENT_WAKE_CMD       shell command run once per item; item JSON on stdin. The command must
 //                        answer through reply.mjs or the /agent/* routes: its stdout is not sent to LINE.
-//                        Unset, items are only printed. agent/echo-agent.mjs is a complete example.
+//                        Unset, items are only printed. Any program works: agent/examples/cli-agent.sh wraps
+//                        a command-line program, and agent/echo-agent.mjs is a complete agent without pickup.
 //   PULL_WAIT_MS        long-poll hold, default 25000 (0 = short-poll)
 //   PULL_INTERVAL_MS    pause between empty short-polls
 //   PICKUP_LOG          JSONL log of pickup timing, default ./pickup.log.jsonl

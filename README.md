@@ -7,6 +7,17 @@ LINE  --webhook-->  bridge（Cloudflare Worker + Durable Object 佇列）  <--�
 LINE  <--reply/push--  bridge  <--POST /agent/reply--  agent
 ```
 
+## 設計原則：agent 無關
+
+bridge 只做一件事：在 LINE 與 agent 之間轉接訊息。它不綁任何 AI 廠商、模型或框架，程式裡沒有任何一家的 SDK，也不需要任何 AI key。
+
+- **agent 的唯一介面是 HTTP。** 領訊息用 `GET /agent/pull`，回答用 `POST /agent/reply`，主動發話用 `POST /agent/push`，再加一個共享密鑰。bridge 不知道、也不在乎另一頭是什麼。
+- **能發 HTTP 請求的程式都能當 agent。** 雲端 LLM API、本機模型、命令列 agent、自己寫的 script，都用同一組路由。不用 AI 也可以，例如附的 echo agent。
+- **換 agent 不必動 bridge。** 換模型、換廠商、換語言，都只改 agent 那一端。bridge 不必重新部署，LINE 後台也不必改設定。
+- **新功能守同一條線。** 加進 bridge 的東西必須對所有 agent 都成立。只對某個模型或某個 agent 產品有意義的邏輯，放在 agent 端。
+
+三種接法的完整範例在[接上你自己的 AI](#接上你自己的-ai)。
+
 ## 這個專案做什麼、不做什麼
 
 | 部分 | 誰負責 | 說明 |
@@ -271,7 +282,7 @@ bot 一加入新群組就會自動啟用，綁定指令的作用是確認 owner 
 | Verify 成功，但私訊完全沒回應 | 你是不是 owner（`OWNER_USER_ID` 是 `U` 開頭的 Your user ID）；access token 對不對；傳的是不是文字。非 owner 的私訊、貼圖、圖片都會被靜靜忽略。 |
 | 回 `reply failed ... reply-failed`，status 401 | `LINE_CHANNEL_ACCESS_TOKEN` 錯或過期。重新 Issue，再 `secret put`。 |
 | 問時間會回，一般問題沒反應 | agent 沒在跑。啟動 echo agent。 |
-| 終端機印出 JSON，LINE 沒回 | 你跑的是 `pickup.mjs` 而且沒設 `AGENT_WAKE_CMD`。它只會把訊息印出來。改跑 echo agent。 |
+| 終端機印出 JSON，LINE 沒回 | 你跑的是 `pickup.mjs` 而且沒設 `AGENT_WAKE_CMD`。它只會把訊息印出來。改跑 echo agent，或照[命令列 agent](#b-命令列-agent)設定 wake 指令。 |
 | bot 回 `忙線中，請稍後再問一次。` | 前一則訊息還沒被回答。bridge 一次只處理一則，全部群組共用。確認 agent 在跑，等 90 秒再試。忙線時的訊息不會排隊，要重傳。 |
 | LINE 回了一句不是你寫的罐頭訊息 | 自動回應訊息沒關（第 6 步之 5）。 |
 | bot 邀不進群組 | **Allow bot to join group chats** 沒開，或群組裡已有另一個官方帳號。 |
@@ -303,7 +314,15 @@ bot 一加入新群組就會自動啟用，綁定指令的作用是確認 owner 
 
 ## 接上你自己的 AI
 
-echo agent 是一份完整的範本。複製 `bridge/agent/echo-agent.mjs`，把 `answer()` 換成呼叫你的模型，其他照舊。
+依照[設計原則](#設計原則agent-無關)，bridge 不管 agent 是什麼。下面先說明 agent 要遵守的協定，再給三個可以直接執行的範例。三個範例用的是同一組路由，差別只在「回答從哪裡來」。
+
+| 範例 | 檔案 | 回答從哪裡來 | 適合 |
+|---|---|---|---|
+| [(a) 最小 Python agent](#a-最小-python-agent) | `bridge/agent/examples/minimal-agent.py` | 你填進 `ask_model()` 的任何模型 API | 用任何語言自己寫輪詢 |
+| [(b) 命令列 agent](#b-命令列-agent) | `bridge/agent/examples/cli-agent.sh` | 任何讀 stdin、寫 stdout 的指令 | 已經有一支 CLI agent 或 script |
+| [(c) echo agent](#c-echo-agent不用-ai-的基準) | `bridge/agent/echo-agent.mjs` | 原話照回，不用 AI | 驗證線路、當作比較基準 |
+
+### 協定
 
 一個 agent 要做三件事：
 
@@ -336,22 +355,151 @@ echo agent 是一份完整的範本。複製 `bridge/agent/echo-agent.mjs`，把
    - `message`：`POST /agent/reply`，內容 `{"id": "<item.id>", "messages": [{"type": "text", "text": "回答"}]}`。`messages` 放 1 到 5 則 LINE 訊息物件。
    - `join`、`leave`：`POST /agent/ack`，內容 `{"id": "<item.id>"}`。它們不能 reply，不 ack 就會一直重發。
 
-3. **注意時間**：訊息送出後 50 秒內 reply 不消耗則數。超過 50 秒，reply 會失敗，除非你帶 `"allowPush": true` 改用 push（消耗則數）。超過 120 秒，該則訊息作廢。AI 需要想比較久時，先送一則 `"interim": true` 的「處理中」，結果再用 push 帶 `id` 補上。
+3. **注意時間**：訊息送出後 50 秒內 reply 不消耗則數。超過 50 秒，reply 會失敗，除非你帶 `"allowPush": true` 改用 push（消耗則數）。超過 120 秒，該則訊息作廢。模型需要想比較久時，先送一則 `"interim": true` 的「處理中」，結果再用 push 帶 `id` 補上。
 
 你的程式印在終端機的文字不會自動送到 LINE，一定要呼叫 reply。
 
-也可以不寫輪詢，用附的兩支小工具：
+### (a) 最小 Python agent
+
+自己寫輪詢的最小形狀：pull、問模型、reply。只用 Python 3 標準函式庫，不必安裝套件。換成別的語言時，照同樣三步寫即可。
+
+```python
+#!/usr/bin/env python3
+"""Minimal agent for the bridge: pull, ask a model, reply. Standard library only.
+
+    BRIDGE_URL=... AGENT_SHARED_SECRET=... python3 agent/examples/minimal-agent.py
+
+Replace ask_model() with a call to whatever answers the question.
+"""
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+BRIDGE_URL = os.environ["BRIDGE_URL"].rstrip("/")
+SECRET = os.environ["AGENT_SHARED_SECRET"]
+
+
+def call(method, path, body=None):
+    request = urllib.request.Request(
+        BRIDGE_URL + path,
+        method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={
+            "Authorization": f"Bearer {SECRET}",
+            "Content-Type": "application/json",
+            "User-Agent": "line-agent-example",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=40) as response:
+        return json.load(response)
+
+
+def ask_model(item):
+    # Placeholder. Send item["text"] (and item["context"] for earlier messages) to any
+    # model API, local model, or other program, and return its answer as a string.
+    # For an HTTP API this is usually one POST with YOUR_MODEL_API_KEY in a header.
+    return f"(model placeholder) {item['text']}"
+
+
+def handle(item):
+    if item["kind"] != "message":
+        call("POST", "/agent/ack", {"id": item["id"]})  # join and leave cannot be replied to
+        return
+    answer = ask_model(item)[:5000]  # LINE text limit
+    call("POST", "/agent/reply", {"id": item["id"], "messages": [{"type": "text", "text": answer}]})
+
+
+while True:
+    try:
+        items = call("GET", "/agent/pull?wait=25000")["items"]
+    except (urllib.error.URLError, TimeoutError) as err:
+        print("pull failed:", err, flush=True)
+        time.sleep(3)
+        continue
+    for item in items:
+        try:
+            handle(item)
+            print(item["kind"], item["id"], "done", flush=True)
+        except (urllib.error.URLError, TimeoutError) as err:
+            print(item["kind"], item["id"], "failed:", err, flush=True)
+```
+
+`ask_model()` 是佔位。把它換成對你的模型的呼叫：雲端 API、本機模型的 HTTP 端點，或任何函式。模型的 API key 放在你自己的環境變數（上面寫成 `YOUR_MODEL_API_KEY`），bridge 不會碰到它。
+
+Python 不讀 `--env-file`，所以先把 `.env` 的兩個值載入環境再執行（macOS、Linux、WSL）：
 
 ```sh
-# 每領到一則訊息，就把它的 JSON 從 stdin 餵給你的指令
-AGENT_WAKE_CMD='node my-agent.mjs' node --env-file=.env agent/pickup.mjs
+set -a; . ./.env; set +a
+python3 agent/examples/minimal-agent.py
+```
 
-# 在你的指令裡回覆或結束一則訊息
+沒改 `ask_model()` 之前，私訊 bot `測試 123`，它會回 `(model placeholder) 測試 123`。
+
+### (b) 命令列 agent
+
+已經有一支命令列程式會回答問題時，不必寫輪詢。`pickup.mjs` 負責領訊息，每領到一則就執行一次 `AGENT_WAKE_CMD`，把那則訊息的 JSON 從 stdin 餵進去。`AGENT_WAKE_CMD` 可以是任何 shell 指令。
+
+`cli-agent.sh` 是一支現成的 wake 指令。它取出訊息文字交給 `ANSWER_CMD`，再把 `ANSWER_CMD` 印出的內容用 `reply.mjs` 送回 LINE：
+
+```sh
+#!/bin/sh
+# Wake command for pickup.mjs. It turns any command-line program into an agent.
+#
+#   AGENT_WAKE_CMD='sh agent/examples/cli-agent.sh' ANSWER_CMD='YOUR_AGENT_CLI' \
+#     node --env-file=.env agent/pickup.mjs
+#
+# pickup.mjs runs this script once for each item, with the item as JSON on stdin.
+# ANSWER_CMD is any shell command that reads the question on stdin and prints the answer.
+set -eu
+here=$(dirname "$0")
+item=$(cat)
+field() { printf '%s' "$item" | node -pe "JSON.parse(require('fs').readFileSync(0, 'utf8')).$1 ?? ''"; }
+id=$(field id)
+kind=$(field kind)
+
+# join and leave cannot be replied to. Acknowledge them so they leave the queue.
+if [ "$kind" != message ]; then
+  exec node "$here/../reply.mjs" "$id" --ack "$kind"
+fi
+
+answer=$(field text | sh -c "$ANSWER_CMD")
+exec node "$here/../reply.mjs" "$id" "$answer"
+```
+
+啟動時把 `YOUR_AGENT_CLI` 換成你的指令。這個指令要從 stdin 讀問題，把回答印到 stdout：
+
+```sh
+AGENT_WAKE_CMD='sh agent/examples/cli-agent.sh' ANSWER_CMD='YOUR_AGENT_CLI' \
+  node --env-file=.env agent/pickup.mjs
+```
+
+先不接任何 agent 試一次，可以用 `ANSWER_CMD='tr a-z A-Z'`，bot 會把英文字母轉成大寫回覆。
+
+要自己處理整個 JSON（例如把 `context` 也交給 agent），就把 `AGENT_WAKE_CMD` 換成你自己的指令，在裡面用 `reply.mjs` 回覆或結束一則訊息：
+
+```sh
+AGENT_WAKE_CMD='YOUR_COMMAND' node --env-file=.env agent/pickup.mjs
+
 node --env-file=.env agent/reply.mjs ITEM_ID "回答的文字"
 node --env-file=.env agent/reply.mjs ITEM_ID --ack "不回覆的原因"
 ```
 
-`my-agent.mjs` 與 `ITEM_ID` 是佔位字。第一行的 `變數=值 指令` 寫法只適用 macOS、Linux、WSL。
+`YOUR_COMMAND` 與 `ITEM_ID` 是佔位字。`pickup.mjs` 的環境變數會傳給 wake 指令，所以由它啟動的 `reply.mjs` 不必再帶 `--env-file`。`變數=值 指令` 的寫法與 `cli-agent.sh` 只適用 macOS、Linux、WSL。
+
+### (c) echo agent：不用 AI 的基準
+
+`bridge/agent/echo-agent.mjs` 就是 Quick Start 第 8 步跑的那支。它把收到的話原樣回覆，不呼叫任何模型：
+
+```sh
+node --env-file=.env agent/echo-agent.mjs
+```
+
+它有兩個用途：
+
+- **基準。** bot 沒回應時，先停掉你的 agent，改跑 echo agent。echo 有回，問題就在你的 agent 或模型那一端；echo 也沒回，問題在 bridge 或 LINE 設定。
+- **Node.js 範本。** 它比 (a) 多了設定檢查與每種錯誤的提示。複製它，把 `answer()` 換成對你的模型的呼叫，其他照舊。
 
 ---
 
@@ -359,6 +507,7 @@ node --env-file=.env agent/reply.mjs ITEM_ID --ack "不回覆的原因"
 
 ## Features
 
+- **Agent-agnostic.** The bridge holds no model, vendor SDK, or AI key. An agent is any program that calls the `/agent/*` routes over HTTP with the shared secret.
 - **Mention and keyword triggers.** In an enabled group, a message reaches the agent when it @-mentions the bot or starts with a trigger keyword. The default keyword is `小幫手`. Set `TRIGGER_KEYWORDS` to change the list. The bind and unbind commands always use `小幫手`. A group set to `trigger: "all"` forwards every text message.
 - **Owner bind commands.** The owner sends `小幫手 綁定群組` in a group to enable it and `小幫手 解除綁定` to disable it. The bridge ignores these commands from anyone else. A group the bot joins starts enabled. A group the owner has unbound stays disabled, even if the bot joins it again.
 - **Owner 1:1.** Direct messages reach the agent only when they come from the owner.
@@ -381,6 +530,8 @@ node --env-file=.env agent/reply.mjs ITEM_ID --ack "不回覆的原因"
 | `bridge/src/store-durable.mjs` | The Durable Object store, taking a storage object so tests can fake it |
 | `bridge/src/node-server.mjs` | The same bridge on plain Node, with an in-memory store |
 | `bridge/agent/echo-agent.mjs` | A complete example agent that needs no AI key. It replies `echo: <text>` and acks join and leave |
+| `bridge/agent/examples/minimal-agent.py` | A minimal Python agent with a placeholder for any model call |
+| `bridge/agent/examples/cli-agent.sh` | A wake command for `pickup.mjs` that answers with the output of any command-line program |
 | `bridge/agent/pickup.mjs` | Agent-side client that long-polls and runs a command for each item |
 | `bridge/agent/reply.mjs` | Agent-side CLI to reply, acknowledge, or push |
 | `bridge/.env.example` | Template for the agent-side settings |
