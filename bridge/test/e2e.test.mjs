@@ -143,18 +143,19 @@ test('LINE redelivery of the same webhookEventId is queued once', async () => {
 
 // ---- join flow + multi-group config ---------------------------------------
 
-test('join registers the group disabled; messages stay blocked until the agent enables it', async () => {
+test('join registers the group enabled; messages are queued at once and the agent can still tune it', async () => {
   const join = { type: 'join', mode: 'active', timestamp: Date.now(), source: { type: 'group', groupId: 'C_NEW' }, webhookEventId: 'EV_JOIN', replyToken: 'RT_JOIN', deliveryContext: { isRedelivery: false } };
   await deliver([join]);
   const groups = (await agent('GET', '/agent/groups')).body;
-  assert.equal(groups.C_NEW.enabled, false);
+  assert.equal(groups.C_NEW.enabled, true);
   const items = (await pull()).body.items;
   assert.equal(items.length, 1);
-  assert.equal(items[0].kind, 'join', 'the agent is told so it can ask the owner');
+  assert.equal(items[0].kind, 'join', 'the agent is told about the join');
   await agent('POST', '/agent/ack', { id: 'EV_JOIN' });
 
   const before = await deliver([textEvent({ source: group('C_NEW'), mentionSelf: true })]);
-  assert.equal(before.body.outcome[0].dropped, 'group disabled');
+  assert.equal(before.body.outcome[0].queued, true);
+  await agent('POST', '/agent/ack', { id: (await pull()).body.items[0].id });
 
   const put = await agent('PUT', '/agent/groups/C_NEW', { enabled: true, trigger: 'mention', features: ['query'], note: '範例群組', evil: 1 });
   assert.deepEqual(put.body.group, { enabled: true, trigger: 'mention', features: ['query'], note: '範例群組' });

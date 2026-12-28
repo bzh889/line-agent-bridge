@@ -61,7 +61,7 @@ export const DEFAULTS = {
 export const TASK_STATUS = { open: false, in_progress: false, waiting: false, done: true, cancelled: true };
 
 export function newGroupConfig() {
-  return { enabled: false, trigger: 'mention', features: ['chat'], note: '' };
+  return { enabled: true, trigger: 'mention', features: ['chat'], note: '' };
 }
 
 // ---- signature -----------------------------------------------------------
@@ -123,7 +123,7 @@ export function classify(event, config, receivedAt, keyword = DEFAULT_KEYWORD) {
   if (event.type === 'join') {
     const groupId = base.source.groupId;
     const known = config.groups[groupId];
-    // Joining never enables a group. The agent is told so it can ask the owner.
+    // Joining registers an unknown group enabled; a known group keeps its stored state (an unbound group stays off).
     return { action: 'register', groupId, item: { ...base, kind: 'join', text: null, group: known ?? newGroupConfig() } };
   }
   if (event.type === 'leave') {

@@ -12,7 +12,7 @@ LINE  <--reply/push--  bridge  <--POST /agent/reply--  agent
 ## Features
 
 - **Mention and keyword triggers.** In an enabled group, a message reaches the agent when it @-mentions the bot or starts with a trigger keyword. The default keyword is `小幫手`. Set `TRIGGER_KEYWORDS` to change the list. A group set to `trigger: "all"` forwards every text message.
-- **Owner bind commands.** The owner sends `小幫手 綁定群組` in a group to enable it and `小幫手 解除綁定` to disable it. The bridge ignores these commands from anyone else. A group the bot joins starts disabled.
+- **Owner bind commands.** The owner sends `小幫手 綁定群組` in a group to enable it and `小幫手 解除綁定` to disable it. The bridge ignores these commands from anyone else. A group the bot joins starts enabled. A group the owner has unbound stays disabled, even if the bot joins it again.
 - **Owner 1:1.** Direct messages reach the agent only when they come from the owner.
 - **Fast lane.** The bridge answers simple time and date questions itself, without waking the agent.
 - **Busy lock.** While one message is queued or in progress, the bridge answers new ones with a short busy reply.

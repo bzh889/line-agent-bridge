@@ -171,6 +171,48 @@ for (const gid of ['C_NEW', 'C_OFF', 'C_ON']) {
   });
 }
 
+test('join registers an unknown group enabled; mention and keyword are then queued', async () => {
+  const s = setup();
+  await s.deliver(ev({ source: { type: 'group', groupId: 'C_J' }, type: 'join' }));
+  assert.equal((await s.groups()).C_J.enabled, true);
+  const [joinItem] = await s.pull();
+  assert.equal(joinItem.kind, 'join');
+  await s.agent('POST', '/agent/ack', { id: joinItem.id });
+  const m = await s.deliver(ev({ source: group('C_J'), mentionSelf: true }));
+  assert.equal(m.outcome[0].queued, true);
+  const [mi] = await s.pull();
+  assert.equal(mi.triggeredBy, 'mention');
+  await s.agent('POST', '/agent/ack', { id: mi.id });
+  s.advance(100_000);
+  const k = await s.deliver(ev({ source: group('C_J'), text: '小幫手 hi' }));
+  assert.equal(k.outcome[0].queued, true);
+});
+
+test('a group with no record and no join is still dropped as unknown', async () => {
+  const s = setup();
+  const r = await s.deliver(ev({ source: group('C_NEVER'), mentionSelf: true }));
+  assert.equal(r.outcome[0].dropped, 'unknown group');
+});
+
+for (const registered of [true, false]) {
+  test(`unbind (${registered ? 'after join' : 'never registered'}) stays disabled, also across a re-join`, async () => {
+    const s = setup();
+    if (registered) await s.deliver(ev({ source: { type: 'group', groupId: 'C_U' }, type: 'join' }));
+    await s.deliver(ev({ source: owner('C_U'), text: '小幫手 解除綁定' }));
+    assert.equal((await s.groups()).C_U.enabled, false);
+    await s.deliver(ev({ source: { type: 'group', groupId: 'C_U' }, type: 'join' }));
+    assert.equal((await s.groups()).C_U.enabled, false, 're-join must not re-enable');
+    const r = await s.deliver(ev({ source: group('C_U'), mentionSelf: true }));
+    assert.equal(r.outcome[0].dropped, 'group disabled');
+  });
+}
+
+test('PUT on an unknown group id creates it enabled unless the body says otherwise', async () => {
+  const s = setup();
+  assert.equal((await s.agent('PUT', '/agent/groups/C_P', { note: 'x' })).body.group.enabled, true);
+  assert.equal((await s.agent('PUT', '/agent/groups/C_Q', { enabled: false })).body.group.enabled, false);
+});
+
 test('bind keeps an existing group trigger', async () => {
   const s = setup({ config: { ownerUserId: OWNER, groups: { C_ALL: grp(false, 'all') } } });
   await s.deliver(ev({ source: owner('C_ALL'), text: '小幫手 綁定群組' }));
