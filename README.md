@@ -91,7 +91,7 @@ Bridge:
 | `AGENT_SHARED_SECRET` | secret | yes | Bearer token for every `/agent/*` route |
 | `OWNER_USER_ID` | secret or var | no | LINE user ID of the owner. Overrides `ownerUserId` in the stored config. |
 | `TRIGGER_KEYWORDS` | var | no | Comma-separated trigger keywords. Default `小幫手`. |
-| `PUBLIC_BASE_URL` | var | no | Origin used in hosted image URLs, for example `https://jarvis-line-bridge.bzh889.workers.dev`. Default is the origin of the upload request. LINE fetches images over HTTPS only. |
+| `PUBLIC_BASE_URL` | var | no | Origin used in hosted image URLs, for example `https://your-bridge.example.workers.dev`. Default is the origin of the upload request. LINE fetches images over HTTPS only. |
 | `INITIAL_CONFIG` | var | no | JSON config used until the first change is stored. See `bridge/config.example.json`. |
 | `MOCK_MODE` | var | no | `1` accepts placeholder secrets. For local tests only. |
 
