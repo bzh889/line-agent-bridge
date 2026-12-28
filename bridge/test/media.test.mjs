@@ -100,9 +100,9 @@ for (const [name, mk] of Object.entries(stores)) {
   });
 
   t('media url uses PUBLIC_BASE_URL when set', async (mk) => {
-    const s = setup(mk, { extraEnv: { PUBLIC_BASE_URL: 'https://jarvis-line-bridge.bzh889.workers.dev/' } });
+    const s = setup(mk, { extraEnv: { PUBLIC_BASE_URL: 'https://bridge.example.workers.dev/' } });
     const up = await s.upload(mp4(), 'video/mp4');
-    assert.equal(up.body.url, `https://jarvis-line-bridge.bzh889.workers.dev/media/${up.body.id}`);
+    assert.equal(up.body.url, `https://bridge.example.workers.dev/media/${up.body.id}`);
   });
 
   t('media upload needs the agent secret; reading does not', async (mk) => {
