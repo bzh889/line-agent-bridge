@@ -3,11 +3,11 @@ import http from 'node:http';
 import { createBridge, lineApiClient } from './core.mjs';
 import { memoryStore } from './store-memory.mjs';
 
-export function startNodeBridge({ port = 0, env, config, lineBase, opts } = {}) {
+export function startNodeBridge({ port = 0, env, config, lineBase, lineDataBase, opts } = {}) {
   const bridge = createBridge({
     store: memoryStore(config),
     env,
-    line: lineApiClient(env.LINE_CHANNEL_ACCESS_TOKEN, lineBase),
+    line: lineApiClient(env.LINE_CHANNEL_ACCESS_TOKEN, lineBase, lineDataBase),
     opts,
   });
   const server = http.createServer((req, res) => {
@@ -46,6 +46,6 @@ if (process.argv[1] && import.meta.url === (await import('node:url')).pathToFile
     TRIGGER_KEYWORDS: process.env.TRIGGER_KEYWORDS,
     PUBLIC_BASE_URL: process.env.PUBLIC_BASE_URL,
   };
-  const server = await startNodeBridge({ port: Number(process.env.PORT ?? 8787), env, config, lineBase: process.env.LINE_API_BASE });
+  const server = await startNodeBridge({ port: Number(process.env.PORT ?? 8787), env, config, lineBase: process.env.LINE_API_BASE, lineDataBase: process.env.LINE_DATA_API_BASE });
   console.log(`bridge listening on ${server.address().port}`);
 }

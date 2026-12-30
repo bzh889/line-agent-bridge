@@ -16,12 +16,17 @@
 //              time), it is never leased again, and a push with its id, a reply with allowPush,
 //              or an ack completes it.
 //              group = GroupConfig snapshot or null; triggeredBy (messages only) =
-//              'keyword' | 'mention' | 'all' | 'owner'. Message items also carry messageId and
-//              quoteToken (string | null, LINE's message.quoteToken; absent on legacy items). Answers
+//              'keyword' | 'mention' | 'all' | 'owner'. Message items also carry messageId,
+//              quotedMessageId (string | null, the message this one replies to), quotedImageUrl (only when
+//              that message is an image the bridge could host; never in itemView) and quoteToken (string | null, LINE's message.quoteToken; absent on legacy items). Answers
 //              to the item quote the original message with it (see withQuote);
 //              pulled message items gain context (ContextEntry[], oldest first, excludes the
 //              triggering message) and tasks (open Task[] for the same context key).
 //   ContextEntry { userId, text, timestamp, messageId }   buffered per key (groupId, or owner userId for 1:1)
+//              Media variants, one per image/video/audio message (see INBOUND_MEDIA), at = timestamp:
+//              { userId, type: 'image', imageUrl, at, timestamp, messageId }
+//              { userId, type: 'video' | 'audio', mediaUrl, at, timestamp, messageId }
+//              The URL is null and skipped = 'too_large' | 'download_failed' | 'unsupported_type' when no file could be hosted.
 //              The bot's own sent messages are entries too: userId = BOT_USER_ID, timestamp = send time,
 //              messageId = LINE's sent-message id, or null when LINE did not return one (null ids are
 //              never deduped).
@@ -73,6 +78,7 @@ export const DEFAULTS = {
   imageMaxBytes: 5 * 1024 * 1024,
   imageTtlMs: 7 * 24 * 60 * 60 * 1000, // every hosted file, whichever route took it
   mediaMaxBytes: 20 * 1024 * 1024,
+  mediaDownloadTimeoutMs: 8_000, // fetching one inbound file from LINE
 };
 
 // Accepted upload types -> whether the bytes start like such a file.
@@ -92,6 +98,13 @@ const HOSTING = {
   '/agent/images': { noun: 'image', types: ['image/jpeg', 'image/png'], maxBytes: 'imageMaxBytes', servePath: '/img/' },
   '/agent/media': { noun: 'media', types: Object.keys(MEDIA_SNIFF), maxBytes: 'mediaMaxBytes', servePath: '/media/' },
 };
+// Inbound LINE message type -> context URL field and the stored types, tried in order against the bytes.
+const INBOUND_MEDIA = {
+  image: { urlField: 'imageUrl', contentTypes: ['image/jpeg', 'image/png'] },
+  video: { urlField: 'mediaUrl', contentTypes: ['video/mp4'] },
+  audio: { urlField: 'mediaUrl', contentTypes: ['audio/mp4', 'audio/mpeg'] },
+};
+const FAR_FUTURE = 9e14; // upToTs that reaches every buffered entry
 const SERVE_PATHS = Object.values(HOSTING).map((h) => h.servePath);
 const IMAGE_ID = /^[0-9a-f]{32}$/;
 
@@ -115,6 +128,25 @@ function fromBase64(text) {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
+}
+
+// Body bytes, or null as soon as they exceed max (the stream is cancelled).
+async function readCapped(body, max) {
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > max) { await reader.cancel(); return null; }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.length; }
+  return out;
 }
 
 // status -> closed
@@ -181,6 +213,7 @@ export function classify(event, config, receivedAt, keyword = DEFAULT_KEYWORD) {
   if (event.type === 'message') {
     base.messageId = event.message?.id ?? null;
     base.quoteToken = event.message?.quoteToken ?? null;
+    base.quotedMessageId = event.message?.quotedMessageId ?? null;
   }
 
   if (event.type === 'join') {
@@ -232,19 +265,23 @@ export function classify(event, config, receivedAt, keyword = DEFAULT_KEYWORD) {
   return { action: 'drop', reason: `source type ${src.type} not handled` };
 }
 
+// Context key of an event's source: an enabled group/room, or the owner's 1:1. null = not buffered.
+function contextKey(event, config) {
+  const src = event.source ?? {};
+  if (src.type === 'user') return config.ownerUserId && src.userId === config.ownerUserId ? src.userId : null;
+  if (src.type === 'group' || src.type === 'room') {
+    const key = src.groupId ?? src.roomId;
+    return config.groups[key]?.enabled ? key : null;
+  }
+  return null;
+}
+
 // Buffered for follow-up context: text from an enabled group/room, or the owner's 1:1.
 export function contextEntry(event, config) {
   if (event.type !== 'message' || event.message?.type !== 'text') return null;
-  const src = event.source ?? {};
-  let key;
-  if (src.type === 'user') {
-    if (!config.ownerUserId || src.userId !== config.ownerUserId) return null;
-    key = src.userId;
-  } else if (src.type === 'group' || src.type === 'room') {
-    key = src.groupId ?? src.roomId;
-    if (!config.groups[key]?.enabled) return null;
-  } else return null;
-  return { key, entry: { userId: src.userId ?? null, text: event.message.text, timestamp: event.timestamp, messageId: event.message.id } };
+  const key = contextKey(event, config);
+  if (key === null) return null;
+  return { key, entry: { userId: event.source.userId ?? null, text: event.message.text, timestamp: event.timestamp, messageId: event.message.id } };
 }
 
 // ---- fast lane (pure) ----------------------------------------------------
@@ -274,7 +311,7 @@ export function fastAnswer(query, nowMs) {
 
 // ---- LINE API client (injectable for tests) ------------------------------
 
-export function lineApiClient(accessToken, base = 'https://api.line.me') {
+export function lineApiClient(accessToken, base = 'https://api.line.me', dataBase = 'https://api-data.line.me') {
   const call = async (method, path, body) => {
     const res = await fetch(base + path, {
       method,
@@ -288,6 +325,9 @@ export function lineApiClient(accessToken, base = 'https://api.line.me') {
     reply: (replyToken, messages) => call('POST', '/v2/bot/message/reply', { replyToken, messages }),
     push: (to, messages) => call('POST', '/v2/bot/message/push', { to, messages }),
     memberCount: (chatId) => call('GET', `/v2/bot/${chatId.startsWith('R') ? 'room' : 'group'}/${chatId}/members/count`),
+    content: (messageId, signal) => fetch(`${dataBase}/v2/bot/message/${messageId}/content`, {
+      headers: { Authorization: `Bearer ${accessToken}` }, signal,
+    }),
     loading: (chatId, seconds) => call('POST', '/v2/bot/chat/loading/start', { chatId, loadingSeconds: seconds }),
   };
 }
@@ -351,7 +391,7 @@ const readJson = async (req) => {
   try { return await req.json(); } catch { throw new BadRequest('body must be JSON'); }
 };
 
-export function createBridge({ store, env, line, now = () => Date.now(), opts = {} }) {
+export function createBridge({ store, env, line, now = () => Date.now(), opts = {}, log = console.warn }) {
   const o = { ...DEFAULTS, ...opts };
   const keyword = keywordPattern(parseKeywords(env.TRIGGER_KEYWORDS));
   const inflight = new Set(); // reply ids being sent; one bridge instance per queue (DO or Node)
@@ -396,6 +436,71 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     } catch { /* LINE down or token rejected: nothing more to do */ }
   }
 
+  // Store bytes under a fresh public id and return where they are served.
+  async function hostFile(contentType, bytes, origin, servePath) {
+    const t = now();
+    await store.purgeImages(t);
+    const id = crypto.randomUUID().replaceAll('-', '');
+    const expiresAt = t + o.imageTtlMs;
+    await store.putImage(id, { contentType, bytes, expiresAt });
+    const base = (env.PUBLIC_BASE_URL || origin).replace(/\/+$/, '');
+    return { id, url: `${base}${servePath}${id}`, expiresAt };
+  }
+
+  // Download one LINE message's file and host it: { url } | { skipped }. Never throws.
+  async function fetchLineMedia(messageId, kind, origin) {
+    const skip = (skipped, why) => { log(`inbound media ${skipped}: messageId=${messageId} kind=${kind} ${why}`); return { skipped }; };
+    try {
+      const res = await line.content(messageId, AbortSignal.timeout(o.mediaDownloadTimeoutMs));
+      if (res.status !== 200) { await res.body?.cancel(); return skip('download_failed', `status ${res.status}`); }
+      if (Number(res.headers.get('Content-Length')) > o.mediaMaxBytes) { await res.body?.cancel(); return skip('too_large', 'Content-Length over the cap'); }
+      const bytes = await readCapped(res.body, o.mediaMaxBytes);
+      if (!bytes) return skip('too_large', 'body over the cap');
+      // The URL is public: host only bytes that really are a type this kind may be.
+      const contentType = INBOUND_MEDIA[kind].contentTypes.find((ct) => MEDIA_SNIFF[ct](bytes));
+      if (!contentType) return skip('unsupported_type', 'bytes are not this kind of file');
+      return { url: (await hostFile(contentType, bytes, origin, HOSTING['/agent/media'].servePath)).url };
+    } catch (err) {
+      return skip('download_failed', `${err?.name}: ${err?.message}`);
+    }
+  }
+
+  const findInContext = async (key, messageId) => (
+    (await store.getContext(key, o.contextBufferSize, FAR_FUTURE)).find((e) => e.messageId === messageId)
+  );
+
+  // Buffer an inbound image/video/audio for later context. Best effort; classify drops the event either way.
+  async function ingestMedia(ev, config, origin) {
+    const kind = ev.message.type;
+    const key = contextKey(ev, config);
+    if (key === null) return;
+    try {
+      if (await findInContext(key, ev.message.id)) return; // LINE redelivery
+      const provider = ev.message.contentProvider;
+      let got;
+      if (provider?.type !== 'external') got = await fetchLineMedia(ev.message.id, kind, origin);
+      else if (typeof provider.originalContentUrl === 'string' && provider.originalContentUrl) got = { url: provider.originalContentUrl };
+      else {
+        log(`inbound media download_failed: messageId=${ev.message.id} kind=${kind} external without originalContentUrl`);
+        got = { skipped: 'download_failed' };
+      }
+      await store.appendContext(key, {
+        userId: ev.source.userId ?? null, type: kind, [INBOUND_MEDIA[kind].urlField]: got.url ?? null,
+        at: ev.timestamp, timestamp: ev.timestamp, messageId: ev.message.id, ...(got.url ? {} : { skipped: got.skipped }),
+      }, o.contextBufferSize);
+    } catch (err) {
+      log(`inbound media not stored: messageId=${ev.message.id} kind=${kind} ${err?.name}: ${err?.message}`);
+    }
+  }
+
+  // URL of the image a message quotes: from context, else fetched from LINE. undefined = none.
+  async function quotedImageUrl(item, origin) {
+    const key = item.source.groupId ?? item.source.userId;
+    const known = await findInContext(key, item.quotedMessageId);
+    if (known) return known.type === 'image' ? known.imageUrl ?? undefined : undefined;
+    return (await fetchLineMedia(item.quotedMessageId, 'image', origin)).url;
+  }
+
   async function webhook(req) {
     const raw = new Uint8Array(await req.arrayBuffer());
     const sig = req.headers.get('X-Line-Signature');
@@ -407,7 +512,9 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     const parsed = safeJson(new TextDecoder().decode(raw));
     const events = Array.isArray(parsed?.events) ? parsed.events : [];
     const outcome = [];
+    const origin = new URL(req.url).origin;
     for (const ev of events) {
+      if (ev.type === 'message' && Object.hasOwn(INBOUND_MEDIA, ev.message?.type)) await ingestMedia(ev, config, origin);
       const ctx = contextEntry(ev, config);
       if (ctx) await store.appendContext(ctx.key, ctx.entry, o.contextBufferSize);
       const c = classify(ev, config, receivedAt, keyword);
@@ -434,6 +541,12 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
           outcome.push({ id: c.item.id, busy: true });
           continue;
         }
+      }
+      if (c.item.quotedMessageId) {
+        try {
+          const url = await quotedImageUrl(c.item, origin);
+          if (url) c.item.quotedImageUrl = url;
+        } catch (err) { log(`quoted image lookup failed: messageId=${c.item.quotedMessageId} ${err?.name}: ${err?.message}`); }
       }
       c.item.deadline = c.item.kind === 'message' ? receivedAt + o.itemDeadlineMs : null;
       const fresh = await store.enqueue(c.item);
@@ -702,13 +815,7 @@ export function createBridge({ store, env, line, now = () => Date.now(), opts = 
     if (bytes.length > max) return tooLarge();
     // The URL is public: only serve bytes that really are the declared type.
     if (!MEDIA_SNIFF[contentType](bytes)) return json(400, { error: `data is not a ${contentType} file` });
-    const t = now();
-    await store.purgeImages(t);
-    const id = crypto.randomUUID().replaceAll('-', '');
-    const expiresAt = t + o.imageTtlMs;
-    await store.putImage(id, { contentType, bytes, expiresAt });
-    const base = (env.PUBLIC_BASE_URL || url.origin).replace(/\/+$/, '');
-    return json(201, { id, url: `${base}${servePath}${id}`, expiresAt });
+    return json(201, await hostFile(contentType, bytes, url.origin, servePath));
   }
 
   async function serveMedia(id, req) {
